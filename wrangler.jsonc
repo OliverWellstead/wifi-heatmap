@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "main": ".open-next/worker.js",
+  "name": "signal-wifi-atlas",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "services": [
+    {
+      // Self-reference binding so OpenNext can reach this Worker internally.
+      "binding": "WORKER_SELF_REFERENCE",
+      "service": "signal-wifi-atlas"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
