@@ -157,6 +157,177 @@ async function initPool(): Promise<Pool | null> {
 }
 
 /* ------------------------------------------------------------------ */
+/* Cloudflare D1 store (Workers only, bound as SIGNAL_DB)              */
+/* ------------------------------------------------------------------ */
+
+type D1Prepared = {
+  bind(...values: unknown[]): D1Prepared;
+  all<T>(): Promise<{ results: T[] }>;
+  first<T>(): Promise<T | null>;
+  run(): Promise<unknown>;
+};
+
+type D1DatabaseLike = {
+  prepare(sql: string): D1Prepared;
+};
+
+let d1SchemaReady = false;
+
+async function getD1(): Promise<D1DatabaseLike | null> {
+  if (!isWorkersRuntime()) return null;
+  try {
+    const { getCloudflareContext } = await import('@opennextjs/cloudflare');
+    const env = getCloudflareContext().env as unknown as Record<string, unknown>;
+    return (env.SIGNAL_DB as D1DatabaseLike | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
+  if (d1SchemaReady) return;
+  await db
+    .prepare(
+      `create table if not exists measurements (
+        id integer primary key autoincrement,
+        created_at integer not null,
+        lat real,
+        lng real,
+        download_mbps real not null,
+        latency_ms real not null,
+        jitter_ms real not null,
+        quality integer not null check (quality between 0 and 100),
+        connection text
+      )`,
+    )
+    .run();
+  await db
+    .prepare(
+      'create index if not exists measurements_created_at_idx on measurements (created_at desc)',
+    )
+    .run();
+  await db
+    .prepare('create index if not exists measurements_geo_idx on measurements (lat, lng)')
+    .run();
+  d1SchemaReady = true;
+}
+
+/** Local solar hour from the unix-ms timestamp and longitude, in 4-hour buckets. */
+const D1_BUCKET_SQL = `cast(((cast(strftime('%H', created_at / 1000, 'unixepoch') as integer) + lng / 15.0 + 24) % 24) / 4 as integer) * 4`;
+
+async function d1Snapshot(db: D1DatabaseLike, requestedStart: number): Promise<Snapshot> {
+  await ensureD1Schema(db);
+  const start = normalizeStart(requestedStart);
+  const cutoff = Date.now() - RANGE_DAYS * 86_400_000;
+
+  const summary = await db
+    .prepare(
+      `select ${D1_BUCKET_SQL} as bucket, count(*) as n
+       from measurements
+       where created_at > ? and lat is not null and lng is not null
+       group by 1`,
+    )
+    .bind(cutoff)
+    .all<{ bucket: number; n: number }>();
+
+  const counts = new Map<number, number>();
+  for (const row of summary.results) counts.set(Number(row.bucket), Number(row.n));
+
+  const usedStart = chooseBucket(start, counts);
+  const buckets: TimeBucket[] = TIME_STARTS.map((bucketStart) => ({
+    start: bucketStart,
+    tests: counts.get(bucketStart) ?? 0,
+  }));
+
+  const recentPromise = db
+    .prepare(
+      `select cast(id as text) as id, created_at as ts, quality as q,
+              round(download_mbps, 1) as d, round(latency_ms, 1) as l,
+              (lat is not null) as mapped
+       from measurements
+       where created_at > ?
+       order by created_at desc
+       limit 12`,
+    )
+    .bind(cutoff)
+    .all<Record<string, unknown>>();
+
+  if (usedStart === null) {
+    const recent = await recentPromise;
+    return {
+      requestedStart: start,
+      usedStart: null,
+      filledFrom: null,
+      buckets,
+      points: [],
+      recent: recent.results.map(toRecent),
+      stats: emptyStats(),
+      storage: 'd1',
+    };
+  }
+
+  const [pointsResult, statsResult, qualitiesResult, recentResult] = await Promise.all([
+    db
+      .prepare(
+        `select round(lat, 2) as lat, round(lng, 2) as lng,
+                cast(round(avg(quality)) as integer) as q,
+                round(avg(download_mbps), 1) as d,
+                round(avg(latency_ms), 1) as l,
+                count(*) as n,
+                max(created_at) as ts
+         from measurements
+         where created_at > ? and lat is not null and lng is not null
+           and ${D1_BUCKET_SQL} = ?
+         group by 1, 2
+         order by n desc
+         limit 4000`,
+      )
+      .bind(cutoff, usedStart)
+      .all<Record<string, unknown>>(),
+    db
+      .prepare(
+        `select count(*) as tests,
+                coalesce(round(avg(download_mbps), 1), 0) as avg_download,
+                coalesce(round(avg(latency_ms), 1), 0) as avg_latency
+         from measurements
+         where created_at > ? and lat is not null and lng is not null
+           and ${D1_BUCKET_SQL} = ?`,
+      )
+      .bind(cutoff, usedStart)
+      .all<Record<string, unknown>>(),
+    db
+      .prepare(
+        `select quality as q
+         from measurements
+         where created_at > ? and lat is not null and lng is not null
+           and ${D1_BUCKET_SQL} = ?`,
+      )
+      .bind(cutoff, usedStart)
+      .all<{ q: number }>(),
+    recentPromise,
+  ]);
+
+  const statRow = statsResult.results[0];
+  const qualities = qualitiesResult.results.map((row) => Number(row.q)).sort((a, b) => a - b);
+
+  return {
+    requestedStart: start,
+    usedStart,
+    filledFrom: usedStart === start ? null : usedStart,
+    buckets,
+    points: pointsResult.results.map(toPoint),
+    recent: recentResult.results.map(toRecent),
+    stats: {
+      tests: Number(statRow?.tests ?? 0),
+      avgDownload: Number(statRow?.avg_download ?? 0),
+      avgLatency: Number(statRow?.avg_latency ?? 0),
+      medianQuality: median(qualities),
+    },
+    storage: 'd1',
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* In-memory store — real results for this process only, no demo data. */
 /* ------------------------------------------------------------------ */
 
@@ -182,6 +353,25 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
   const latencyMs = roundTo(input.latencyMs, 2);
   const jitterMs = roundTo(input.jitterMs, 2);
   const connection = input.connection ? input.connection.slice(0, 24) : null;
+
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const ts = Date.now();
+      const row = await d1
+        .prepare(
+          `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection)
+           values (?, ?, ?, ?, ?, ?, ?, ?)
+           returning id`,
+        )
+        .bind(ts, lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection)
+        .first<{ id: number | string }>();
+      return { id: String(row?.id ?? ts), ts, downloadMbps, latencyMs, jitterMs, quality, lat, lng };
+    } catch (error) {
+      console.error('[signal] d1 write failed, falling back', error);
+    }
+  }
 
   const pool = await getPool();
   if (pool) {
@@ -231,6 +421,16 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
 
 export async function getSnapshot(requestedStart: number): Promise<Snapshot> {
   const start = normalizeStart(requestedStart);
+
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      return await d1Snapshot(d1, start);
+    } catch (error) {
+      console.error('[signal] d1 snapshot failed, falling back', error);
+    }
+  }
+
   const pool = await getPool();
 
   if (pool) {

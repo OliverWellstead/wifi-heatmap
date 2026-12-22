@@ -661,8 +661,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             </span>
           </div>
           <div className="footer-right">
-            <span className={`chip ${snapshot.storage === 'postgres' ? 'ok' : 'amber'}`}>
-              {snapshot.storage === 'postgres' ? 'shared postgres' : 'memory only'}
+            <span className={`chip ${snapshot.storage !== 'memory' ? 'ok' : 'amber'}`}>
+              {snapshot.storage === 'postgres'
+                ? 'shared postgres'
+                : snapshot.storage === 'd1'
+                  ? 'shared cloudflare database'
+                  : 'memory only'}
             </span>
             <span className="dim">Coordinates rounded to 2 decimals.</span>
           </div>

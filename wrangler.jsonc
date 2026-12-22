@@ -4,6 +4,19 @@
   "name": "signal-wifi-atlas",
   "compatibility_date": "2026-12-17",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "routes": [
+    {
+      "pattern": "signal.oliverwellstead.com",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "SIGNAL_DB",
+      "database_name": "signal-db",
+      "database_id": "2a856dec-1f94-41fc-af17-4e626e1eb272"
+    }
+  ],
   "assets": {
     "directory": ".open-next/assets",
     "binding": "ASSETS"

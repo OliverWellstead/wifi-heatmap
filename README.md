@@ -54,20 +54,21 @@ each get their own empty memory store — fine for a demo, wrong for the shared 
 ### Cloudflare Workers
 
 The repo includes an [OpenNext for Cloudflare](https://opennext.js.org/cloudflare) setup
-(`open-next.config.ts`, `wrangler.jsonc`). A Worker needs a hosted Postgres it can reach over TCP,
-because a database on your own machine cannot be reached from Cloudflare.
+(`open-next.config.ts`, `wrangler.jsonc`). On Workers the app stores tests in Cloudflare D1, bound
+as `SIGNAL_DB`. The table and indexes are created on first use.
 
 ```bash
 npx wrangler login
-npx wrangler secret put DATABASE_URL   # paste the hosted Postgres URL
-npm run cf:preview                     # build and test locally in Workers
-npm run cf:deploy                      # build and deploy to Workers
+npm run cf:preview   # build and test locally in Workers (local D1 data)
+npm run cf:deploy    # build and deploy to Workers
 ```
 
-`wrangler.jsonc` uses the Worker name `signal-wifi-atlas`. Change it there and in the
-`WORKER_SELF_REFERENCE` service binding if you want another name. For a local Worker preview, put
-the database URL in `.dev.vars` (git-ignored). For the local Homebrew Postgres use `127.0.0.1`
-instead of `localhost`, because the Workers socket hangs on `localhost`.
+To use your own D1 database, run `npx wrangler d1 create <name>` and put the id in `wrangler.jsonc`.
+The Worker name `signal-wifi-atlas` and the custom domain `signal.oliverwellstead.com` are also in
+`wrangler.jsonc`; change them there (and in the `WORKER_SELF_REFERENCE` service) for another setup.
+A `DATABASE_URL` secret is optional on Workers: Postgres is used on Node hosts and as a fallback,
+while the D1 binding is used whenever it is present. Local `next dev` still uses Postgres via
+`DATABASE_URL` in `.env.local`.
 
 The table grows by one row per test. Reads only ever look back 7 days, so a periodic
 `delete from measurements where created_at < now() - interval '30 days';` (cron or a Neon scheduled

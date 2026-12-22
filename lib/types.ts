@@ -42,7 +42,7 @@ export type Snapshot = {
   points: SnapshotPoint[];
   recent: RecentTest[];
   stats: SnapshotStats;
-  storage: 'postgres' | 'memory';
+  storage: 'postgres' | 'd1' | 'memory';
 };
 
 export type TestResult = {
