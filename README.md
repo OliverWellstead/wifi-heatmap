@@ -5,6 +5,9 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 
 - **One map, all data**: every mapped test ever stored is shown at once on one heatmap. There are
   no time-of-day windows or timezone filters. The map starts empty when no mapped data exists.
+- **Never deletes data**: raw measurement rows stay. If the table gets very dense (over 10,000
+  mapped tests) or a read is slow (over 500 ms), the map briefly shows wider averaged cells (about
+  11 km) and then tries the finer grid again.
 - **Dots when zoomed in**: point dots show only when zoomed in (zoom 6 and above). When zoomed
   out, the map shows only the heat layer.
 - **Periodic tests**: seven latency probes plus a ~3 MB streamed download, on a 1 min / 5 min /
@@ -15,17 +18,23 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Weak links still count**: slow probes are skipped, a timed-out download keeps the bytes that
   arrived, and a test with no usable reply is still stored at a very low score. Location lookup
   runs alongside the test and falls back to a cached or last shared position.
-- **Place search and free Wi-Fi finder**: search any place (OpenStreetMap Nominatim) to move the
-  map and sort community-logged free Wi-Fi spots by distance. Anyone can add a spot with a network
-  name, optional password and optional place name; spots are public.
+- **Place search and free Wi-Fi finder**: search any place (OpenStreetMap Nominatim, through the
+  cached `/api/search` route) to move the map and sort community-logged free Wi-Fi spots by
+  distance. Spots are public.
+- **Google sign-in for spots**: adding a free Wi-Fi spot needs a Google sign-in, which stops
+  anonymous spam. Only the person who added a spot can remove it, and any signed-in person can
+  report it. After 3 reports a spot is hidden from the list; its row is kept. Running speed tests
+  and viewing the map still needs no account.
 - **Social preview**: `public/og.png` is served as the Open Graph and Twitter card image.
 - **Keyless**: plain OpenStreetMap tiles (no map key), browser geolocation (no key), and an
   optional Postgres URL (not an API key).
 - **No demo data**: nothing is seeded or faked. Without a database, results exist only in memory for
   the current server process and the map starts empty.
-- **Anonymous by design**: no accounts, cookies, device IDs or IPs stored. Location sharing is on
-  by default (the browser asks for permission), but it is optional, coarse (network-based, no GPS)
-  and rounded to **2 decimals (~1 km)** on the server.
+- **Anonymous tests**: running a test needs no account, and tests store no accounts, cookies,
+  device IDs or IPs. Location sharing is on by default (the browser asks for permission), but it
+  is optional, coarse (network-based, no GPS) and rounded to **2 decimals (~1 km)** on the server.
+  Only managing free Wi-Fi spots needs Google sign-in. The session lives in a signed, HttpOnly
+  cookie, and a spot stores the Google account id and display name of the person who added it.
 - **Server-side scoring**: the browser posts raw metrics; the server recomputes the 0–100 score
   (speed 45%, latency 35%, jitter 20%) and validates + rate-limits submissions.
 
@@ -77,9 +86,28 @@ A `DATABASE_URL` secret is optional on Workers: Postgres is used on Node hosts a
 while the D1 binding is used whenever it is present. Local `next dev` still uses Postgres via
 `DATABASE_URL` in `.env.local`.
 
-The table grows by one row per test. Reads cover all rows, so a periodic
-`delete from measurements where created_at < now() - interval '30 days';` (cron or a Neon scheduled
-query) is enough to keep it small.
+The table grows by one row per test and **nothing is deleted automatically**. When mapped tests
+pass 10,000 rows, or a snapshot read takes longer than 500 ms, the snapshot switches to wider
+averaged cells for 10 minutes to stay fast; all raw rows are kept. Free Wi-Fi spots that are
+removed or reported 3 times are hidden, not deleted.
+
+### Google sign-in (for adding Wi-Fi spots)
+
+1. In Google Cloud Console, create an OAuth client ID of type **Web application**.
+2. Add the authorised redirect URI `https://signal.oliverwellstead.com/api/auth/google/callback`.
+   For local work also add `http://localhost:3000/api/auth/google/callback`.
+3. Set the three values. On the Worker:
+
+   ```bash
+   npx wrangler secret put GOOGLE_CLIENT_ID
+   npx wrangler secret put GOOGLE_CLIENT_SECRET
+   npx wrangler secret put AUTH_SECRET   # for example: openssl rand -hex 32
+   ```
+
+   For local `next dev`, put the same three in `.env.local` (or `.dev.vars` for wrangler preview).
+
+Without them, the sign-in button is hidden and `POST /api/wifi` returns 401. Tests and the map work
+as before.
 
 ## API
 
@@ -89,10 +117,17 @@ query) is enough to keep it small.
 | `GET /api/throughput?bytes=N` | Streams incompressible random bytes (32 KB–8 MB) for the download test. |
 | `GET /api/results` | All-time heat points, recent tests and stats. |
 | `POST /api/results` | Stores one test. Body: `{ downloadMbps, latencyMs, jitterMs, lat?, lng?, radiusKm?, connection? }`. |
-| `GET /api/wifi` | Community-logged free Wi-Fi spots. |
-| `POST /api/wifi` | Adds a free Wi-Fi spot. Body: `{ name, password?, place?, lat, lng }`. |
+| `GET /api/wifi` | Community-logged free Wi-Fi spots (hidden ones left out). |
+| `POST /api/wifi` | Adds a free Wi-Fi spot. Google sign-in required. Body: `{ name, password?, place?, lat, lng }`. |
+| `DELETE /api/wifi/[id]` | Hides a spot you added. Google sign-in required. |
+| `POST /api/wifi/[id]` | Reports a spot. Google sign-in required; 3 reports hide it. |
+| `GET /api/search?q=...` | Place search proxy (Nominatim) with a 10 minute cache and rate limit. |
+| `GET /api/auth/me` | Current signed-in user, and whether sign-in is set up. |
+| `GET /api/auth/google/start` | Starts Google sign-in. |
+| `GET /api/auth/google/callback` | Google callback; sets the signed session cookie. |
+| `POST /api/auth/logout` | Clears the signed session cookie. |
 
-`POST` is limited to 40 tests per minute per address and payloads under 4 KB.
+`POST /api/results` is limited to 40 tests per minute per address. Payloads must be under 4 KB.
 
 ## Schema
 
@@ -116,7 +151,17 @@ create table if not exists wifi_spots (
   password text,
   place text,
   lat double precision not null,
-  lng double precision not null
+  lng double precision not null,
+  owner_sub text,
+  owner_name text,
+  deleted_at timestamptz
+);
+
+create table if not exists wifi_reports (
+  spot_id bigint not null,
+  reporter_sub text not null,
+  created_at timestamptz not null default now(),
+  primary key (spot_id, reporter_sub)
 );
 ```
 

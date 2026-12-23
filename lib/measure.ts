@@ -143,12 +143,31 @@ export async function measureDownload(
   return Math.max(0.01, mbps);
 }
 
-/** Coarse location: network-based, no GPS lock needed, battery friendly. */
+/** Connection type as far as the browser will tell us (Android Chrome only, mostly). */
+export type ConnectionInfo = { type: 'wifi' | 'mobile' | 'other' | 'unknown'; known: boolean };
+
+export function detectConnection(): ConnectionInfo {
+  if (typeof navigator === 'undefined') return { type: 'unknown', known: false };
+  const connection = (navigator as Navigator & { connection?: { type?: string } }).connection;
+  const type = connection?.type;
+  if (type === 'wifi' || type === 'ethernet' || type === 'wimax') {
+    return { type: 'wifi', known: true };
+  }
+  if (type === 'cellular') return { type: 'mobile', known: true };
+  if (type === 'none') return { type: 'other', known: true };
+  return { type: 'unknown', known: false };
+}
+
+/**
+ * Coarse location: network-based by default, no GPS lock needed, battery friendly.
+ * Pass highAccuracy for a GPS fix that also works with no internet (trip mode).
+ */
 export function getApproxLocation(
-  options: { maximumAge?: number; timeout?: number } = {},
+  options: { maximumAge?: number; timeout?: number; highAccuracy?: boolean } = {},
 ): Promise<Coords> {
   const maximumAge = options.maximumAge ?? 300_000;
   const timeout = options.timeout ?? 15_000;
+  const highAccuracy = options.highAccuracy ?? false;
   return new Promise((resolve, reject) => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       reject(new Error('This browser cannot share a location.'));
@@ -162,7 +181,7 @@ export function getApproxLocation(
     navigator.geolocation.getCurrentPosition(
       (position) => resolve({ lat: position.coords.latitude, lng: position.coords.longitude }),
       (error) => reject(error),
-      { enableHighAccuracy: false, timeout, maximumAge },
+      { enableHighAccuracy: highAccuracy, timeout, maximumAge },
     );
   });
 }

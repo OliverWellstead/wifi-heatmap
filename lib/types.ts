@@ -1,3 +1,12 @@
+/** What a stored row means. */
+export type MeasurementKind =
+  /** A full speed test. */
+  | 'test'
+  /** A light check that reached the server but was not on Wi-Fi (mobile data, no Wi-Fi here). */
+  | 'mobile'
+  /** No usable connection: a failed test or a manual "No Wi-Fi here" mark. */
+  | 'nosignal';
+
 export type SnapshotPoint = {
   lat: number;
   lng: number;
@@ -8,6 +17,8 @@ export type SnapshotPoint = {
   ts: number;
   /** Heat radius in km (2–10). */
   r: number;
+  /** Cell kind: a Wi-Fi test, mobile-data only, or no connection. Defaults to 'test'. */
+  k?: MeasurementKind;
 };
 
 export type RecentTest = {
@@ -17,6 +28,7 @@ export type RecentTest = {
   d: number;
   l: number;
   mapped: boolean;
+  k?: MeasurementKind;
 };
 
 export type SnapshotStats = {
@@ -42,6 +54,7 @@ export type TestResult = {
   quality: number;
   lat: number | null;
   lng: number | null;
+  k?: MeasurementKind;
 };
 
 export type WifiSpot = {
@@ -50,16 +63,34 @@ export type WifiSpot = {
   name: string;
   password: string | null;
   place: string | null;
+  note?: string | null;
   lat: number;
   lng: number;
+  /** Name of the signed-in person who added it; null for older spots. */
+  by: string | null;
+  reports: number;
+  reported: boolean;
+  mine: boolean;
+  /** True while the spot is only saved on this device and waits to upload. */
+  pending?: boolean;
+};
+
+export type AuthUser = {
+  sub: string;
+  name: string;
+  email: string;
+  picture?: string | null;
 };
 
 export type WifiSpotInput = {
   name: string;
   password?: string | null;
   place?: string | null;
+  note?: string | null;
   lat: number;
   lng: number;
+  /** Time the spot was logged on the device (ms), for spots synced later. */
+  at?: number | null;
 };
 
 export type SaveInput = {
@@ -70,7 +101,29 @@ export type SaveInput = {
   lng?: number | null;
   connection?: string | null;
   radiusKm?: number | null;
+  kind?: MeasurementKind | string | null;
+  note?: string | null;
+  /** Time the test ran on the device (ms), for results synced later. */
+  at?: number | null;
 };
+
+/** One raw stored row, used by the trip export. */
+export type MeasurementRow = {
+  ts: number;
+  lat: number | null;
+  lng: number | null;
+  downloadMbps: number;
+  latencyMs: number;
+  jitterMs: number;
+  quality: number;
+  kind: MeasurementKind;
+  connection: string | null;
+  note: string | null;
+};
+
+export function normalizeKind(value: unknown): MeasurementKind {
+  return value === 'mobile' || value === 'nosignal' ? value : 'test';
+}
 
 export function emptySnapshot(): Snapshot {
   return {

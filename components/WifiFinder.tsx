@@ -1,9 +1,9 @@
 'use client';
 
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { distanceKm, getApproxLocation, locationErrorMessage, type Coords } from '@/lib/measure';
 import { timeAgo } from '@/lib/format';
-import type { WifiSpot } from '@/lib/types';
+import type { AuthUser, WifiSpot } from '@/lib/types';
 
 type Anchor = { lat: number; lng: number; label: string } | null;
 
@@ -17,6 +17,13 @@ export default function WifiFinder({
   onPicking,
   onFocus,
   onAdded,
+  onQueued,
+  onRemoved,
+  onRefresh,
+  user,
+  authConfigured,
+  preferGps = false,
+  openFormKey = 0,
 }: {
   spots: WifiSpot[];
   anchor: Anchor;
@@ -27,16 +34,31 @@ export default function WifiFinder({
   onPicking: (picking: boolean) => void;
   onFocus: (spot: WifiSpot) => void;
   onAdded: (spot: WifiSpot) => void;
+  onQueued: (spot: WifiSpot) => void;
+  onRemoved: (id: string) => void;
+  onRefresh: () => void;
+  user: AuthUser | null;
+  authConfigured: boolean;
+  /** Prefer a real GPS fix (works with no internet) for locations. */
+  preferGps?: boolean;
+  /** Changes when another button asks this form to open and find a location. */
+  openFormKey?: number;
 }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [place, setPlace] = useState('');
+  const [noteText, setNoteText] = useState('');
   const [filter, setFilter] = useState('');
   const [locating, setLocating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
+
+  useEffect(() => {
+    if (!user) setOpen(false);
+  }, [user]);
 
   const sorted = useMemo(() => {
     const rows = spots.map((spot) => ({
@@ -48,7 +70,7 @@ export default function WifiFinder({
     const needle = filter.trim().toLowerCase();
     if (!needle) return rows;
     return rows.filter(({ spot }) =>
-      `${spot.name} ${spot.place ?? ''}`.toLowerCase().includes(needle),
+      `${spot.name} ${spot.place ?? ''} ${spot.by ?? ''}`.toLowerCase().includes(needle),
     );
   }, [spots, anchor, filter]);
 
@@ -57,7 +79,11 @@ export default function WifiFinder({
     onPicking(false);
     setLocating(true);
     try {
-      const target = await getApproxLocation({ maximumAge: 0, timeout: 15_000 });
+      const target = await getApproxLocation({
+        maximumAge: 0,
+        timeout: 15_000,
+        highAccuracy: preferGps,
+      });
       onCoords({ lat: Number(target.lat.toFixed(4)), lng: Number(target.lng.toFixed(4)) });
     } catch (failure) {
       if (me) {
@@ -71,6 +97,20 @@ export default function WifiFinder({
     }
   };
 
+  // The "Log this Wi-Fi" button in the trip panel opens this form and starts a location lookup.
+  const openKeyRef = useRef(0);
+  useEffect(() => {
+    if (!openFormKey || openFormKey === openKeyRef.current) return;
+    openKeyRef.current = openFormKey;
+    if (!user) return;
+    setOpen(true);
+    setError('');
+    setNote('');
+    onPicking(false);
+    void findLocation();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openFormKey, user]);
+
   const toggleForm = () => {
     setOpen((value) => !value);
     setError('');
@@ -81,6 +121,10 @@ export default function WifiFinder({
     event.preventDefault();
     setError('');
     setNote('');
+    if (!user) {
+      setError('Sign in with Google to add a Wi-Fi spot.');
+      return;
+    }
     if (!name.trim()) {
       setError('Add a network name.');
       return;
@@ -90,36 +134,120 @@ export default function WifiFinder({
       return;
     }
     setSubmitting(true);
-    try {
-      const response = await fetch('/api/wifi', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name.trim(),
-          password: password.trim() || null,
-          place: place.trim() || null,
-          lat: coords.lat,
-          lng: coords.lng,
-        }),
+    const payload = {
+      name: name.trim(),
+      password: password.trim() || null,
+      place: place.trim() || null,
+      note: noteText.trim() || null,
+      lat: coords.lat,
+      lng: coords.lng,
+      at: Date.now(),
+    };
+    const queueLocal = () => {
+      onQueued({
+        id: `local-${Date.now()}`,
+        ts: payload.at,
+        name: payload.name,
+        password: payload.password,
+        place: payload.place,
+        note: payload.note,
+        lat: payload.lat,
+        lng: payload.lng,
+        by: user.name,
+        reports: 0,
+        reported: false,
+        mine: false,
+        pending: true,
       });
-      const payload = (await response.json().catch(() => null)) as
-        | { spot?: WifiSpot; error?: string }
-        | null;
-      if (!response.ok || !payload?.spot) {
-        throw new Error(payload?.error ?? `Could not add this spot (${response.status})`);
-      }
-      onAdded(payload.spot);
       setName('');
       setPassword('');
       setPlace('');
+      setNoteText('');
       onCoords(null);
       onPicking(false);
       setOpen(false);
-      setNote(`Added ${payload.spot.name} to the free Wi-Fi map.`);
+      setNote(`Saved ${payload.name} on this device. It will upload when you are online.`);
+    };
+    try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        queueLocal();
+        return;
+      }
+      let response: Response;
+      try {
+        response = await fetch('/api/wifi', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // No connection right now: keep the spot on the device.
+        queueLocal();
+        return;
+      }
+      const result = (await response.json().catch(() => null)) as
+        | { spot?: WifiSpot; error?: string }
+        | null;
+      if (!response.ok || !result?.spot) {
+        throw new Error(result?.error ?? `Could not add this spot (${response.status})`);
+      }
+      onAdded(result.spot);
+      setName('');
+      setPassword('');
+      setPlace('');
+      setNoteText('');
+      onCoords(null);
+      onPicking(false);
+      setOpen(false);
+      setNote(`Added ${result.spot.name} to the free Wi-Fi map.`);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not add this spot.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const removeSpot = async (spot: WifiSpot) => {
+    setError('');
+    setNote('');
+    setBusyId(spot.id);
+    try {
+      const response = await fetch(`/api/wifi/${spot.id}`, { method: 'DELETE' });
+      const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+      if (!response.ok) {
+        throw new Error(payload?.error ?? `Could not remove this spot (${response.status})`);
+      }
+      onRemoved(spot.id);
+      setNote(`Removed ${spot.name} from the map.`);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Could not remove this spot.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const reportSpot = async (spot: WifiSpot) => {
+    setError('');
+    setNote('');
+    setBusyId(spot.id);
+    try {
+      const response = await fetch(`/api/wifi/${spot.id}`, { method: 'POST' });
+      const payload = (await response.json().catch(() => null)) as
+        | { error?: string; hidden?: boolean; threshold?: number }
+        | null;
+      if (!response.ok) {
+        throw new Error(payload?.error ?? `Could not report this spot (${response.status})`);
+      }
+      onRefresh();
+      setNote(
+        payload?.hidden
+          ? `Reported. ${spot.name} is now hidden from the list.`
+          : `Reported ${spot.name}. It hides after ${payload?.threshold ?? 3} reports.`,
+      );
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Could not report this spot.');
+    } finally {
+      setBusyId('');
     }
   };
 
@@ -133,18 +261,29 @@ export default function WifiFinder({
             {anchor ? ` · nearest to ${anchor.label}` : ''}
           </p>
         </div>
-        <button
-          type="button"
-          className="map-btn accent"
-          onClick={toggleForm}
-          aria-expanded={open}
-        >
-          {open ? 'Close form' : '+ Add free Wi-Fi'}
-        </button>
+        {user ? (
+          <button
+            type="button"
+            className="map-btn accent"
+            onClick={toggleForm}
+            aria-expanded={open}
+          >
+            {open ? 'Close form' : '+ Add free Wi-Fi'}
+          </button>
+        ) : authConfigured ? (
+          <a className="map-btn accent" href="/api/auth/google/start?next=/">
+            Sign in with Google to add a spot
+          </a>
+        ) : (
+          <span className="wifi-hint">Adding spots is off until Google sign-in is set up.</span>
+        )}
       </div>
 
-      {open && (
+      {open && user && (
         <form className="wifi-form" onSubmit={submit}>
+          <p className="wifi-hint">
+            Adding as {user.name}. Only you can remove your own spots.
+          </p>
           <div className="wifi-fields">
             <label className="wifi-field">
               <span>Network name</span>
@@ -174,6 +313,16 @@ export default function WifiFinder({
                 maxLength={80}
                 placeholder="e.g. Central library, Perth"
                 onChange={(event) => setPlace(event.target.value)}
+              />
+            </label>
+            <label className="wifi-field">
+              <span>Short note (optional)</span>
+              <input
+                className="wifi-input"
+                value={noteText}
+                maxLength={140}
+                placeholder="e.g. Good for calls near the counter"
+                onChange={(event) => setNoteText(event.target.value)}
               />
             </label>
             <div className="wifi-field">
@@ -219,6 +368,7 @@ export default function WifiFinder({
       )}
 
       {note && <p className="notice wifi-notice">{note}</p>}
+      {error && !open && <p className="notice warn wifi-notice">{error}</p>}
 
       {spots.length === 0 ? (
         <p className="wifi-empty">
@@ -245,7 +395,7 @@ export default function WifiFinder({
           ) : (
             <ul className="wifi-list">
               {sorted.slice(0, 80).map(({ spot, km }) => (
-                <li key={spot.id}>
+                <li key={spot.id} className="wifi-row">
                   <button type="button" className="wifi-item" onClick={() => onFocus(spot)}>
                     <span className="wifi-item-main">
                       <strong>{spot.name}</strong>
@@ -257,12 +407,41 @@ export default function WifiFinder({
                       ) : (
                         <span className="wifi-item-pass">No password</span>
                       )}
+                      {spot.note && <span className="wifi-item-note">{spot.note}</span>}
                       {km != null && (
                         <span>{km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`}</span>
                       )}
-                      <span>{timeAgo(spot.ts)}</span>
+                      {spot.pending ? (
+                        <span className="wifi-item-wait">waiting to upload</span>
+                      ) : (
+                        <span>{timeAgo(spot.ts)}</span>
+                      )}
+                      {spot.by && <span>by {spot.by}</span>}
                     </span>
                   </button>
+                  {user && !spot.pending && (
+                    <div className="wifi-row-actions">
+                      {spot.mine ? (
+                        <button
+                          type="button"
+                          className="wifi-action danger"
+                          onClick={() => void removeSpot(spot)}
+                          disabled={busyId === spot.id}
+                        >
+                          {busyId === spot.id ? '…' : 'Remove'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="wifi-action"
+                          onClick={() => void reportSpot(spot)}
+                          disabled={busyId === spot.id || spot.reported}
+                        >
+                          {spot.reported ? 'Reported' : 'Report'}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>

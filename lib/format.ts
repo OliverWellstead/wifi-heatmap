@@ -1,17 +1,3 @@
-export function formatMbps(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return '—';
-  if (value >= 100) return value.toFixed(0);
-  if (value >= 10) return value.toFixed(1);
-  return value.toFixed(2);
-}
-
-export function formatMs(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return '—';
-  if (value >= 100) return value.toFixed(0);
-  if (value >= 10) return value.toFixed(1);
-  return value.toFixed(1);
-}
-
 export function formatCount(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—';
   if (value >= 10000) return `${(value / 1000).toFixed(0)}k`;

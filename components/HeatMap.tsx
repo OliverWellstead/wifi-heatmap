@@ -54,7 +54,9 @@ function buildHeatUrl(
   if (spanX <= 0 || spanY <= 0) return TRANSPARENT;
 
   const weights = new Float32Array(width * height);
-  const qualities = new Float32Array(width * height);
+  const reds = new Float32Array(width * height);
+  const greens = new Float32Array(width * height);
+  const blues = new Float32Array(width * height);
   const peaks = new Float32Array(width * height);
 
   const KM_PER_DEG_LAT = 110.574;
@@ -76,6 +78,15 @@ function buildHeatUrl(
 
     const x = ((lng - bounds.west) / spanX) * width;
     const y = ((northY - mercatorY(point.lat)) / spanY) * height;
+
+    // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
+    const kind = point.k ?? 'test';
+    const [pointRed, pointGreen, pointBlue] =
+      kind === 'test'
+        ? qualityRgb(point.q)
+        : kind === 'nosignal'
+          ? [42, 46, 54]
+          : [126, 132, 141];
 
     // Radius follows how far the device moved since the last test (2–10 km).
     const radiusKm = Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD;
@@ -117,7 +128,9 @@ function buildHeatUrl(
         if (influence <= CUT) continue;
         const index = row + px;
         weights[index] += influence;
-        qualities[index] += influence * point.q;
+        reds[index] += influence * pointRed;
+        greens[index] += influence * pointGreen;
+        blues[index] += influence * pointBlue;
         if (influence > peaks[index]) peaks[index] = influence;
       }
     }
@@ -146,14 +159,15 @@ function buildHeatUrl(
       const weight = weights[index];
       if (weight < 0.035) continue;
       if (isLand && !isLand(lat, bounds.west + ((px + 0.5) / width) * spanX)) continue;
-      const quality = qualities[index] / weight;
-      const [red, green, blue] = qualityRgb(quality);
+      const red = Math.round(reds[index] / weight);
+      const green = Math.round(greens[index] / weight);
+      const blue = Math.round(blues[index] / weight);
       // Opacity comes from the nearest location only, not from the test count.
       const alpha = Math.min(0.9, 1 - Math.exp(-1.15 * peaks[index])) * 255;
       const offset = index * 4;
-      data[offset] = red;
-      data[offset + 1] = green;
-      data[offset + 2] = blue;
+      data[offset] = Math.max(0, Math.min(255, red));
+      data[offset + 1] = Math.max(0, Math.min(255, green));
+      data[offset + 2] = Math.max(0, Math.min(255, blue));
       data[offset + 3] = Math.round(alpha);
     }
   }
@@ -163,6 +177,18 @@ function buildHeatUrl(
 }
 
 function popupHtml(point: SnapshotPoint): string {
+  const kind = point.k ?? 'test';
+  if (kind !== 'test') {
+    const checks = `${point.n} check${point.n === 1 ? '' : 's'}`;
+    const title = kind === 'nosignal' ? 'No connection' : 'No Wi-Fi here';
+    const detail = kind === 'nosignal' ? 'No internet at this place' : 'Mobile data only — no Wi-Fi';
+    const color = kind === 'nosignal' ? '#2a2e36' : '#7e848d';
+    return `<div class="map-pop">
+    <div class="map-pop-top"><span class="map-pop-dot" style="background:${color}"></span><strong>${title}</strong></div>
+    <div class="map-pop-meta">${detail} · ${checks}</div>
+    <div class="map-pop-time">${timeAgo(point.ts)}</div>
+  </div>`;
+  }
   const grade = gradeOf(point.q);
   const tests = `${point.n} test${point.n === 1 ? '' : 's'}`;
   return `<div class="map-pop">
@@ -174,14 +200,17 @@ function popupHtml(point: SnapshotPoint): string {
 
 function wifiPopupHtml(spot: WifiSpot): string {
   const place = spot.place ? `<div class="wifi-pop-place">${escapeHtml(spot.place)}</div>` : '';
+  const note = spot.note ? `<div class="wifi-pop-note">${escapeHtml(spot.note)}</div>` : '';
   const password = spot.password
     ? `<div class="wifi-pop-pass">Password: <code>${escapeHtml(spot.password)}</code></div>`
     : '<div class="wifi-pop-pass">No password listed</div>';
+  const by = spot.by ? ` · by ${escapeHtml(spot.by)}` : '';
   return `<div class="wifi-pop">
     <div class="wifi-pop-top"><span class="wifi-pop-dot"></span><strong>${escapeHtml(spot.name)}</strong></div>
     ${place}
+    ${note}
     ${password}
-    <div class="map-pop-time">Added ${timeAgo(spot.ts)} · community spot</div>
+    <div class="map-pop-time">${spot.pending ? 'Waiting to upload' : `Added ${timeAgo(spot.ts)}`}${by}</div>
   </div>`;
 }
 
@@ -341,7 +370,13 @@ function HeatMap({
         if (map.getZoom() >= 6 && allPoints.length > 0) {
           for (const point of allPoints.slice(0, 700)) {
             if (!padded.contains([point.lat, point.lng])) continue;
-            const color = qualityColor(point.q);
+            const kind = point.k ?? 'test';
+            const color =
+              kind === 'test'
+                ? qualityColor(point.q)
+                : kind === 'nosignal'
+                  ? '#2a2e36'
+                  : '#7e848d';
             L.circleMarker([point.lat, point.lng], {
               radius: 4 + Math.min(3.4, Math.log2(1 + point.n)),
               color: '#ffffff',
@@ -488,32 +523,25 @@ function HeatMap({
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const response = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${encodeURIComponent(text)}`,
-        {
-          signal: controller.signal,
-          headers: { Accept: 'application/json', 'Accept-Language': 'en' },
-        },
-      );
-      if (!response.ok) throw new Error('Place search failed');
-      const data = (await response.json()) as Array<{
-        display_name?: string;
-        lat?: string;
-        lon?: string;
-      }>;
-      const places: PlaceAnchor[] = [];
-      for (const item of data) {
-        const lat = Number(item.lat);
-        const lng = Number(item.lon);
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-        const label = (item.display_name ?? '').split(',').slice(0, 3).join(',').trim();
-        if (!label) continue;
-        places.push({ lat, lng, label });
+      const response = await fetch(`/api/search?q=${encodeURIComponent(text)}`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      const payload = (await response.json().catch(() => null)) as
+        | { places?: PlaceAnchor[]; error?: string }
+        | null;
+      if (!response.ok) {
+        throw new Error(payload?.error ?? 'Place search is unavailable right now.');
       }
+      const places = Array.isArray(payload?.places) ? payload.places : [];
       setResults(places);
       if (places.length === 0) setSearchMsg('No places found.');
-    } catch {
-      setSearchMsg('Place search is unavailable right now.');
+    } catch (error) {
+      setSearchMsg(
+        error instanceof Error && error.name !== 'AbortError'
+          ? error.message
+          : 'Place search is unavailable right now.',
+      );
     } finally {
       window.clearTimeout(timer);
       setSearching(false);
@@ -617,6 +645,10 @@ function HeatMap({
             <span>Poor</span>
             <span>Fair</span>
             <span>Great</span>
+          </div>
+          <div className="map-legend-extra">
+            <span><i className="legend-swatch is-off" aria-hidden="true"></i>No connection</span>
+            <span><i className="legend-swatch is-mobile" aria-hidden="true"></i>Mobile data only</span>
           </div>
           <span className="map-legend-note">
             2–10 km radius by distance moved since last test · colour = average quality · land only

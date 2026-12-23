@@ -14,6 +14,8 @@ export const metadata: Metadata = {
   title: SITE_TITLE,
   description: SITE_DESCRIPTION,
   applicationName: 'SIGNAL',
+  manifest: '/manifest.webmanifest',
+  appleWebApp: { capable: true, title: 'SIGNAL', statusBarStyle: 'default' },
   alternates: { canonical: '/' },
   openGraph: {
     title: SITE_TITLE,

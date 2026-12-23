@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getAuthConfig, readSessionUser } from '@/lib/auth';
 import { getWifiSpots, saveWifiSpot } from '@/lib/store';
 
 export const runtime = 'nodejs';
@@ -28,7 +29,8 @@ function allow(key: string): boolean {
 
 export async function GET() {
   try {
-    const spots = await getWifiSpots();
+    const user = await readSessionUser();
+    const spots = await getWifiSpots(user?.sub ?? null);
     return Response.json({ spots }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('[signal] GET /api/wifi failed', error);
@@ -37,9 +39,20 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  const address = forwarded || request.headers.get('x-real-ip') || 'local';
-  const key = createHash('sha256').update(`${address}|wifi`).digest('hex').slice(0, 24);
+  const user = await readSessionUser();
+  if (!user) {
+    const config = await getAuthConfig();
+    return Response.json(
+      {
+        error: config.configured
+          ? 'Sign in with Google to add a Wi-Fi spot.'
+          : 'Adding Wi-Fi spots needs Google sign-in setup first.',
+      },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const key = createHash('sha256').update(`${user.sub}|wifi`).digest('hex').slice(0, 24);
   if (!allow(key)) {
     return Response.json({ error: 'Too many spots added — give it a minute.' }, { status: 429 });
   }
@@ -81,15 +94,22 @@ export async function POST(request: Request) {
   const password =
     typeof input.password === 'string' ? input.password.trim().slice(0, 100) : '';
   const place = typeof input.place === 'string' ? input.place.trim().slice(0, 80) : '';
+  const note = typeof input.note === 'string' ? input.note.trim().slice(0, 140) : '';
+  const at = typeof input.at === 'number' && Number.isFinite(input.at) ? input.at : null;
 
   try {
-    const spot = await saveWifiSpot({
-      name,
-      password: password || null,
-      place: place || null,
-      lat,
-      lng,
-    });
+    const spot = await saveWifiSpot(
+      {
+        name,
+        password: password || null,
+        place: place || null,
+        note: note || null,
+        lat,
+        lng,
+        at,
+      },
+      { sub: user.sub, name: user.name },
+    );
     return Response.json({ spot }, { status: 201, headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('[signal] POST /api/wifi failed', error);
