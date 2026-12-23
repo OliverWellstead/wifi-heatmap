@@ -4,11 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Gauge from './Gauge';
 import HeatMap from './HeatMap';
 import Sparkline from './Sparkline';
+import WifiFinder from './WifiFinder';
 import {
+  distanceKm,
   getApproxLocation,
   locationErrorMessage,
   measureDownload,
   measureLatency,
+  radiusForMove,
   type Coords,
 } from '@/lib/measure';
 import { computeQuality, gradeOf, roundTo, verdictOf } from '@/lib/quality';
@@ -20,7 +23,7 @@ import {
   timeWindowLabel,
 } from '@/lib/format';
 import { TIME_STARTS } from '@/lib/types';
-import type { Snapshot, TestResult, TimeBucket } from '@/lib/types';
+import type { Snapshot, TestResult, TimeBucket, WifiSpot } from '@/lib/types';
 
 const TEST_BYTES = 3_000_000;
 
@@ -49,8 +52,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [running, setRunning] = useState(false);
 
   const [auto, setAuto] = useState(true);
-  const [intervalSec, setIntervalSec] = useState(300);
-  const [share, setShare] = useState(false);
+  const [intervalSec, setIntervalSec] = useState(60);
+  const [share, setShare] = useState(true);
   const [locating, setLocating] = useState(false);
   const [geoNote, setGeoNote] = useState('');
   const [me, setMe] = useState<Coords | null>(null);
@@ -58,6 +61,16 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [hydrated, setHydrated] = useState(false);
   const [nextRunAt, setNextRunAt] = useState<number | null>(null);
   const [clock, setClock] = useState(0);
+
+  const [wifiSpots, setWifiSpots] = useState<WifiSpot[]>([]);
+  const [spotCoords, setSpotCoords] = useState<Coords | null>(null);
+  const [pickingSpot, setPickingSpot] = useState(false);
+  const [placeAnchor, setPlaceAnchor] = useState<{ lat: number; lng: number; label: string } | null>(
+    null,
+  );
+  const [focusRequest, setFocusRequest] = useState<{ lat: number; lng: number; id: number } | null>(
+    null,
+  );
 
   const timeRef = useRef<number>(initial.requestedStart);
   const requestIdRef = useRef(0);
@@ -70,6 +83,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const loadRef = useRef<() => Promise<void>>(async () => {});
   const startedRef = useRef(false);
   const alignedRef = useRef(false);
+  const focusIdRef = useRef(0);
 
   /* ---------------------------------------------------------------- */
   /* Shared data                                                       */
@@ -126,6 +140,26 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     const tick = window.setInterval(() => setClock((value) => value + 1), 20_000);
     return () => window.clearInterval(tick);
   }, []);
+
+  /* Community free Wi-Fi spots. */
+  const loadWifi = useCallback(async () => {
+    try {
+      const response = await fetch('/api/wifi', { cache: 'no-store' });
+      if (!response.ok) return;
+      const data = (await response.json()) as { spots?: WifiSpot[] };
+      if (Array.isArray(data.spots)) setWifiSpots(data.spots);
+    } catch {
+      /* keep the last list */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadWifi();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void loadWifi();
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [loadWifi]);
 
   /* ---------------------------------------------------------------- */
   /* Preferences                                                       */
@@ -193,16 +227,54 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   /* ---------------------------------------------------------------- */
 
   const resolveLocation = useCallback(async (): Promise<Coords | null> => {
-    const cached = geoRef.current;
-    if (cached && Date.now() - cached.at < 10 * 60_000) {
-      return { lat: cached.lat, lng: cached.lng };
-    }
+    // Always try a fresh position first: the heat radius depends on movement.
     try {
-      const coords = await getApproxLocation();
+      const coords = await getApproxLocation({ maximumAge: 0, timeout: 10_000 });
       geoRef.current = { ...coords, at: Date.now() };
       return coords;
     } catch {
-      return null;
+      /* A weak link can fail the network lookup; try a cached position next. */
+    }
+    try {
+      const coords = await getApproxLocation({ maximumAge: 1_800_000, timeout: 6_000 });
+      geoRef.current = { ...coords, at: Date.now() };
+      return coords;
+    } catch {
+      /* Fall back to the last place this device shared. */
+    }
+    try {
+      const stored = localStorage.getItem('signal.lastpos.v1');
+      if (stored) {
+        const previous = JSON.parse(stored) as { lat?: unknown; lng?: unknown };
+        if (typeof previous.lat === 'number' && typeof previous.lng === 'number') {
+          return { lat: previous.lat, lng: previous.lng };
+        }
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return null;
+  }, []);
+
+  /** Distance moved since the last shared test, clamped to a 2–10 km radius. */
+  const radiusFor = useCallback((coords: Coords): number => {
+    // The first test starts at 2 km.
+    try {
+      const stored = localStorage.getItem('signal.lastpos.v1');
+      if (!stored) return 2;
+      const previous = JSON.parse(stored) as { lat?: unknown; lng?: unknown };
+      if (typeof previous.lat !== 'number' || typeof previous.lng !== 'number') return 2;
+      return radiusForMove(distanceKm({ lat: previous.lat, lng: previous.lng }, coords));
+    } catch {
+      return 2;
+    }
+  }, []);
+
+  const rememberPosition = useCallback((coords: Coords) => {
+    try {
+      localStorage.setItem('signal.lastpos.v1', JSON.stringify(coords));
+    } catch {
+      /* ignore quota errors */
     }
   }, []);
 
@@ -219,32 +291,48 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
     const startedAt = Date.now();
 
+    // Ask for a location while the test runs, so a slow lookup overlaps it.
+    const locationPromise: Promise<Coords | null> = shareRef.current
+      ? resolveLocation()
+      : Promise.resolve(null);
+
     try {
-      const ping = await measureLatency();
-      setLive({ latencyMs: ping.latency, jitterMs: ping.jitter });
+      let latencyMs = 5000;
+      let jitterMs = 1500;
+      try {
+        const ping = await measureLatency();
+        latencyMs = ping.latency;
+        jitterMs = ping.jitter;
+      } catch {
+        // No probe came back. Keep the test and score it as a weak link.
+      }
+      setLive({ latencyMs, jitterMs });
       setPhase('download');
 
-      const downloadMbps = await measureDownload(
-        (sample) => {
-          setProgress(sample.fraction);
-          setLive((current) => ({ ...current, downloadMbps: sample.mbps }));
-        },
-        ping.latency,
-        { bytes: TEST_BYTES },
-      );
+      let downloadMbps = 0.01;
+      try {
+        downloadMbps = await measureDownload(
+          (sample) => {
+            setProgress(sample.fraction);
+            setLive((current) => ({ ...current, downloadMbps: sample.mbps }));
+          },
+          latencyMs,
+          { bytes: TEST_BYTES },
+        );
+      } catch {
+        // Nothing arrived in time. Still add a very low result for this place.
+        downloadMbps = 0.01;
+        setLive((current) => ({ ...current, downloadMbps }));
+      }
 
-      const quality = computeQuality({
-        downloadMbps,
-        latencyMs: ping.latency,
-        jitterMs: ping.jitter,
-      });
+      const quality = computeQuality({ downloadMbps, latencyMs, jitterMs });
 
       const result: TestResult = {
         id: `local-${startedAt}`,
         ts: Date.now(),
         downloadMbps: roundTo(downloadMbps, 2),
-        latencyMs: roundTo(ping.latency, 2),
-        jitterMs: roundTo(ping.jitter, 2),
+        latencyMs: roundTo(latencyMs, 2),
+        jitterMs: roundTo(jitterMs, 2),
         quality,
         lat: null,
         lng: null,
@@ -255,22 +343,49 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       setPhase('sharing');
 
       let coords: Coords | null = null;
-      if (shareRef.current) coords = await resolveLocation();
-      if (coords) setMe(coords);
+      let radiusKm: number | null = null;
+      if (shareRef.current) coords = await locationPromise;
+      if (coords) {
+        setMe(coords);
+        radiusKm = radiusFor(coords);
+      } else if (shareRef.current) {
+        setGeoNote('Location is not available. This test is shared without a place.');
+      }
 
       try {
-        const response = await fetch('/api/results', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            downloadMbps: result.downloadMbps,
-            latencyMs: result.latencyMs,
-            jitterMs: result.jitterMs,
-            lat: coords?.lat ?? null,
-            lng: coords?.lng ?? null,
-            connection: 'browser',
-          }),
+        const body = JSON.stringify({
+          downloadMbps: result.downloadMbps,
+          latencyMs: result.latencyMs,
+          jitterMs: result.jitterMs,
+          lat: coords?.lat ?? null,
+          lng: coords?.lng ?? null,
+          radiusKm,
+          connection: 'browser',
         });
+
+        // On a weak link the upload can fail or return 5xx: try a few times before giving up.
+        let response: Response | null = null;
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const next = await fetch('/api/results', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body,
+            });
+            if (next.status < 500) {
+              response = next;
+              break;
+            }
+            lastError = new Error(`Could not share this test (${next.status})`);
+          } catch (networkError) {
+            lastError = networkError;
+          }
+          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
+        }
+        if (!response) {
+          throw lastError instanceof Error ? lastError : new Error('Could not reach the server.');
+        }
 
         if (!response.ok) {
           const payload = (await response.json().catch(() => null)) as { error?: string } | null;
@@ -278,6 +393,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         }
 
         setShareError(null);
+        if (coords) rememberPosition(coords);
         await loadRef.current();
       } catch (shareFailure) {
         setShareError(
@@ -304,7 +420,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         setNextRunAt(null);
       }
     }
-  }, [resolveLocation]);
+  }, [resolveLocation, radiusFor, rememberPosition]);
 
   useEffect(() => {
     if (!hydrated || startedRef.current) return;
@@ -365,7 +481,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
     setLocating(true);
     try {
-      const coords = await getApproxLocation();
+      const coords = await getApproxLocation({ maximumAge: 0 });
       geoRef.current = { ...coords, at: Date.now() };
       shareRef.current = true;
       setShare(true);
@@ -413,7 +529,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             : 0;
 
   const intervalLabel =
-    INTERVALS.find((option) => option.value === intervalSec)?.label.toLowerCase() ?? '5 min';
+    INTERVALS.find((option) => option.value === intervalSec)?.label.toLowerCase() ?? '1 min';
 
   return (
     <div className="shell">
@@ -504,6 +620,45 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               me={share ? me : null}
               loading={loading}
               focusKey={snapshot.usedStart ?? timeStart}
+              wifiSpots={wifiSpots}
+              focusRequest={focusRequest}
+              onPlaceSelect={setPlaceAnchor}
+              picking={pickingSpot}
+              onMapClick={(coords) => {
+                if (!pickingSpot) return;
+                setSpotCoords({
+                  lat: roundTo(coords.lat, 4),
+                  lng: roundTo(coords.lng, 4),
+                });
+                setPickingSpot(false);
+              }}
+            />
+
+            <WifiFinder
+              spots={wifiSpots}
+              anchor={
+                placeAnchor ??
+                (share && me ? { lat: me.lat, lng: me.lng, label: 'your location' } : null)
+              }
+              me={share ? me : null}
+              coords={spotCoords}
+              onCoords={setSpotCoords}
+              picking={pickingSpot}
+              onPicking={setPickingSpot}
+              onFocus={(spot) => {
+                focusIdRef.current += 1;
+                setFocusRequest({ lat: spot.lat, lng: spot.lng, id: focusIdRef.current });
+              }}
+              onAdded={(spot) => {
+                setWifiSpots((previous) => [
+                  spot,
+                  ...previous.filter((item) => item.id !== spot.id),
+                ]);
+                setSpotCoords(null);
+                setPickingSpot(false);
+                focusIdRef.current += 1;
+                setFocusRequest({ lat: spot.lat, lng: spot.lng, id: focusIdRef.current });
+              }}
             />
 
           </section>

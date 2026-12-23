@@ -1,18 +1,22 @@
 'use client';
 
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import 'leaflet/dist/leaflet.css';
 import type { ImageOverlay, LayerGroup, Map as LeafletMap, Marker } from 'leaflet';
 import { gradeOf, qualityColor, qualityGradient, qualityRgb } from '@/lib/quality';
 import { timeAgo } from '@/lib/format';
-import type { SnapshotPoint } from '@/lib/types';
+import { loadLandMask, type LandMask, type LandTester } from '@/lib/land';
+import type { SnapshotPoint, WifiSpot } from '@/lib/types';
 import { getApproxLocation, locationErrorMessage, type Coords } from '@/lib/measure';
 
 type Bounds = { west: number; east: number; north: number; south: number };
+type PlaceAnchor = { lat: number; lng: number; label: string };
+type FocusRequest = { lat: number; lng: number; id: number } | null;
 
 const MAX_LAT = 85.05112878;
+// A fully transparent 1x1 PNG (alpha 0).
 const TRANSPARENT =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
 function mercatorY(lat: number): number {
   const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
@@ -20,11 +24,26 @@ function mercatorY(lat: number): number {
   return Math.log(Math.tan(Math.PI / 4 + radians / 2));
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Paints an average-quality field into a small grid and lets the browser
  * smooth it while stretching the image over the current map bounds.
+ * Pixels over water are left empty so the heat stays on land.
  */
-function buildHeatUrl(points: SnapshotPoint[], bounds: Bounds, aspect: number): string {
+function buildHeatUrl(
+  points: SnapshotPoint[],
+  bounds: Bounds,
+  aspect: number,
+  isLand: LandTester | null,
+): string {
   const width = 144;
   const height = Math.max(48, Math.min(180, Math.round(width / Math.max(0.6, aspect))));
 
@@ -36,14 +55,17 @@ function buildHeatUrl(points: SnapshotPoint[], bounds: Bounds, aspect: number): 
 
   const weights = new Float32Array(width * height);
   const qualities = new Float32Array(width * height);
+  const peaks = new Float32Array(width * height);
 
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
   const DEG_TO_RAD = Math.PI / 180;
-  const REACH = 2.1;
+  const REACH = 2.6;
   const REACH_SQ = REACH * REACH;
   // Influence below this value is outside the circular reach.
   const CUT = Math.exp(-REACH_SQ / 2.4);
+  // A wider brush than the stored radius closes gaps between tests on long roads.
+  const SPREAD = 2.4;
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
 
@@ -55,19 +77,20 @@ function buildHeatUrl(points: SnapshotPoint[], bounds: Bounds, aspect: number): 
     const x = ((lng - bounds.west) / spanX) * width;
     const y = ((northY - mercatorY(point.lat)) / spanY) * height;
 
-    // Each test covers a circle of 3 km diameter (1.5 km radius) on the ground.
+    // Radius follows how far the device moved since the last test (2–10 km).
+    const radiusKm = Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
-    const rx = Math.max(0.35, 1.5 / kmPerPxX);
-    const ry = Math.max(0.35, 1.5 / kmPerPxY);
+    const rx = Math.max(0.35, radiusKm / kmPerPxX);
+    const ry = Math.max(0.35, radiusKm / kmPerPxY);
     const boxX = Math.ceil(rx * REACH);
     const boxY = Math.ceil(ry * REACH);
 
     if (x + boxX < 0 || x - boxX > width - 1 || y + boxY < 0 || y - boxY > height - 1) continue;
 
-    const weight = 1 + Math.min(2.4, Math.log2(1 + point.n) * 0.7);
-    const weightedQuality = weight * point.q;
+    // Each location counts once. Tests at the same spot are already averaged
+    // into the point, so more tests must not make the colour stronger.
     const x0 = Math.max(0, Math.floor(x - boxX));
     const x1 = Math.min(width - 1, Math.ceil(x + boxX));
     const y0 = Math.max(0, Math.floor(y - boxY));
@@ -93,8 +116,9 @@ function buildHeatUrl(points: SnapshotPoint[], bounds: Bounds, aspect: number): 
         const influence = expX[px] * fy;
         if (influence <= CUT) continue;
         const index = row + px;
-        weights[index] += influence * weight;
-        qualities[index] += influence * weightedQuality;
+        weights[index] += influence;
+        qualities[index] += influence * point.q;
+        if (influence > peaks[index]) peaks[index] = influence;
       }
     }
   }
@@ -108,17 +132,30 @@ function buildHeatUrl(points: SnapshotPoint[], bounds: Bounds, aspect: number): 
   const image = context.createImageData(width, height);
   const data = image.data;
 
-  for (let index = 0; index < width * height; index++) {
-    const weight = weights[index];
-    if (weight < 0.035) continue;
-    const quality = qualities[index] / weight;
-    const [red, green, blue] = qualityRgb(quality);
-    const alpha = Math.min(0.9, 1 - Math.exp(-0.5 * weight)) * 255;
-    const offset = index * 4;
-    data[offset] = red;
-    data[offset + 1] = green;
-    data[offset + 2] = blue;
-    data[offset + 3] = Math.round(alpha);
+  const rowLat = new Float32Array(height);
+  for (let py = 0; py < height; py++) {
+    const y = northY - ((py + 0.5) / height) * spanY;
+    rowLat[py] = Math.atan(Math.sinh(y)) / DEG_TO_RAD;
+  }
+
+  for (let py = 0; py < height; py++) {
+    const lat = rowLat[py];
+    const row = py * width;
+    for (let px = 0; px < width; px++) {
+      const index = row + px;
+      const weight = weights[index];
+      if (weight < 0.035) continue;
+      if (isLand && !isLand(lat, bounds.west + ((px + 0.5) / width) * spanX)) continue;
+      const quality = qualities[index] / weight;
+      const [red, green, blue] = qualityRgb(quality);
+      // Opacity comes from the nearest location only, not from the test count.
+      const alpha = Math.min(0.9, 1 - Math.exp(-1.15 * peaks[index])) * 255;
+      const offset = index * 4;
+      data[offset] = red;
+      data[offset + 1] = green;
+      data[offset + 2] = blue;
+      data[offset + 3] = Math.round(alpha);
+    }
   }
 
   context.putImageData(image, 0, 0);
@@ -135,29 +172,94 @@ function popupHtml(point: SnapshotPoint): string {
   </div>`;
 }
 
+function wifiPopupHtml(spot: WifiSpot): string {
+  const place = spot.place ? `<div class="wifi-pop-place">${escapeHtml(spot.place)}</div>` : '';
+  const password = spot.password
+    ? `<div class="wifi-pop-pass">Password: <code>${escapeHtml(spot.password)}</code></div>`
+    : '<div class="wifi-pop-pass">No password listed</div>';
+  return `<div class="wifi-pop">
+    <div class="wifi-pop-top"><span class="wifi-pop-dot"></span><strong>${escapeHtml(spot.name)}</strong></div>
+    ${place}
+    ${password}
+    <div class="map-pop-time">Added ${timeAgo(spot.ts)} · community spot</div>
+  </div>`;
+}
+
 function HeatMap({
   points,
   me,
   loading = false,
   focusKey,
+  wifiSpots = [],
+  focusRequest = null,
+  onPlaceSelect,
+  onMapClick,
+  picking = false,
 }: {
   points: SnapshotPoint[];
   me: Coords | null;
   loading?: boolean;
   focusKey: number | null;
+  wifiSpots?: WifiSpot[];
+  focusRequest?: FocusRequest;
+  onPlaceSelect?: (anchor: PlaceAnchor | null) => void;
+  onMapClick?: (coords: Coords) => void;
+  picking?: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<LeafletMap | null>(null);
+  const leafletRef = useRef<typeof import('leaflet') | null>(null);
+  const searchMarkerRef = useRef<Marker | null>(null);
+  const clickRef = useRef(onMapClick);
   const redrawRef = useRef<() => void>(() => {});
   const pointsRef = useRef(points);
   const meRef = useRef<Coords | null>(me);
   const focusRef = useRef<number | null>(null);
   const focusKeyRef = useRef<number | null>(focusKey);
+  const wifiRef = useRef(wifiSpots);
   const hadPointsRef = useRef(false);
+  const landRef = useRef<LandMask | null>(null);
   const [ownPos, setOwnPos] = useState<Coords | null>(null);
   const [locating, setLocating] = useState(false);
   const [locMsg, setLocMsg] = useState('');
-  const myPos = me ?? ownPos;
+  const myPos = ownPos ?? me;
+
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<PlaceAnchor[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchMsg, setSearchMsg] = useState('');
+  const [selected, setSelected] = useState<PlaceAnchor | null>(null);
+  const [mapReady, setMapReady] = useState(false);
+
+  useEffect(() => {
+    clickRef.current = onMapClick;
+  }, [onMapClick]);
+
+  // A pin marks the place found by the search box.
+  useEffect(() => {
+    const L = leafletRef.current;
+    const map = mapRef.current;
+    if (searchMarkerRef.current) {
+      map?.removeLayer(searchMarkerRef.current);
+      searchMarkerRef.current = null;
+    }
+    if (!mapReady || !L || !map || !selected) return;
+    searchMarkerRef.current = L.marker([selected.lat, selected.lng], {
+      interactive: false,
+      zIndexOffset: 800,
+      icon: L.divIcon({
+        className: 'search-marker',
+        html: '<span class="search-pin"></span>',
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+      }),
+    }).addTo(map);
+  }, [selected, mapReady]);
+
+  // A position from the next shared test replaces the one the button found.
+  useEffect(() => {
+    setOwnPos(null);
+  }, [me]);
 
   useEffect(() => {
     let disposed = false;
@@ -183,6 +285,12 @@ function HeatMap({
         maxBoundsViscosity: 0.5,
       });
       mapRef.current = map;
+      leafletRef.current = L;
+      setMapReady(true);
+
+      map.on('click', (event) => {
+        clickRef.current?.({ lat: event.latlng.lat, lng: event.latlng.lng });
+      });
 
       // Plain OpenStreetMap tiles: no account, no API key.
       L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -201,6 +309,7 @@ function HeatMap({
       }).addTo(map);
 
       const markerLayer: LayerGroup = L.layerGroup().addTo(map);
+      const wifiLayer: LayerGroup = L.layerGroup().addTo(map);
       let meMarker: Marker | null = null;
 
       const redraw = () => {
@@ -217,10 +326,13 @@ function HeatMap({
           south: Math.max(-MAX_LAT, padded.getSouth()),
         };
 
+        const mask = landRef.current;
+        const tester = mask ? mask.within(bounds) : null;
+
         overlay.setBounds(padded);
         overlay.setUrl(
           allPoints.length > 0
-            ? buildHeatUrl(allPoints, bounds, size.x / Math.max(1, size.y))
+            ? buildHeatUrl(allPoints, bounds, size.x / Math.max(1, size.y), tester)
             : TRANSPARENT,
         );
 
@@ -240,6 +352,22 @@ function HeatMap({
               .bindPopup(popupHtml(point), { closeButton: false, maxWidth: 240 })
               .addTo(markerLayer);
           }
+        }
+
+        wifiLayer.clearLayers();
+        for (const spot of wifiRef.current) {
+          if (!padded.contains([spot.lat, spot.lng])) continue;
+          L.marker([spot.lat, spot.lng], {
+            zIndexOffset: 500,
+            icon: L.divIcon({
+              className: 'wifi-marker',
+              html: '<span class="wifi-pin"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="12.2" r="1.7" fill="currentColor"/><path d="M5 9.2a4.4 4.4 0 0 1 6 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M2.6 6.6a7.8 7.8 0 0 1 10.8 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" opacity=".55"/></svg></span>',
+              iconSize: [24, 24],
+              iconAnchor: [12, 12],
+            }),
+          })
+            .bindPopup(wifiPopupHtml(spot), { closeButton: false, maxWidth: 240 })
+            .addTo(wifiLayer);
         }
 
         if (meMarker) {
@@ -288,6 +416,13 @@ function HeatMap({
       observer = new ResizeObserver(() => map?.invalidateSize());
       observer.observe(hostRef.current);
 
+      // Land shapes load once; redraw when they arrive so water pixels disappear.
+      void loadLandMask().then((mask) => {
+        if (disposed || !mask) return;
+        landRef.current = mask;
+        redrawRef.current();
+      });
+
       redraw();
     };
 
@@ -310,28 +445,140 @@ function HeatMap({
     redrawRef.current();
   }, [points, myPos, focusKey]);
 
-  const goToMe = async () => {
-    let target = myPos;
-    if (!target) {
-      setLocMsg('');
-      setLocating(true);
-      try {
-        target = await getApproxLocation();
-        setOwnPos(target);
-      } catch (failure) {
-        setLocMsg(locationErrorMessage(failure));
-        return;
-      } finally {
-        setLocating(false);
-      }
-    }
+  useEffect(() => {
+    wifiRef.current = wifiSpots;
+    redrawRef.current();
+  }, [wifiSpots]);
+
+  useEffect(() => {
+    if (!focusRequest) return;
     const map = mapRef.current;
-    if (map) map.flyTo([target.lat, target.lng], Math.max(map.getZoom(), 12), { duration: 0.9 });
+    if (!map) return;
+    map.flyTo([focusRequest.lat, focusRequest.lng], Math.max(map.getZoom(), 14), { duration: 0.8 });
+  }, [focusRequest]);
+
+  const goToMe = async () => {
+    // Always ask the device for a fresh position: the device may have moved
+    // since the last test, so the old point must not be reused.
+    setLocMsg('');
+    setLocating(true);
+    try {
+      const target = await getApproxLocation({ maximumAge: 0 });
+      setOwnPos(target);
+      const map = mapRef.current;
+      if (map) map.flyTo([target.lat, target.lng], Math.max(map.getZoom(), 12), { duration: 0.9 });
+    } catch (failure) {
+      setLocMsg(locationErrorMessage(failure));
+    } finally {
+      setLocating(false);
+    }
+  };
+
+  const runSearch = async (event: FormEvent) => {
+    event.preventDefault();
+    const text = query.trim();
+    if (text.length < 2) {
+      setSearchMsg('Type at least two letters.');
+      return;
+    }
+    setSearching(true);
+    setSearchMsg('');
+    setResults([]);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${encodeURIComponent(text)}`,
+        {
+          signal: controller.signal,
+          headers: { Accept: 'application/json', 'Accept-Language': 'en' },
+        },
+      );
+      if (!response.ok) throw new Error('Place search failed');
+      const data = (await response.json()) as Array<{
+        display_name?: string;
+        lat?: string;
+        lon?: string;
+      }>;
+      const places: PlaceAnchor[] = [];
+      for (const item of data) {
+        const lat = Number(item.lat);
+        const lng = Number(item.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+        const label = (item.display_name ?? '').split(',').slice(0, 3).join(',').trim();
+        if (!label) continue;
+        places.push({ lat, lng, label });
+      }
+      setResults(places);
+      if (places.length === 0) setSearchMsg('No places found.');
+    } catch {
+      setSearchMsg('Place search is unavailable right now.');
+    } finally {
+      window.clearTimeout(timer);
+      setSearching(false);
+    }
+  };
+
+  const choosePlace = (place: PlaceAnchor) => {
+    setSelected(place);
+    setResults([]);
+    setSearchMsg('');
+    setQuery(place.label);
+    const map = mapRef.current;
+    if (map) map.flyTo([place.lat, place.lng], Math.max(map.getZoom(), 12), { duration: 0.9 });
+    onPlaceSelect?.(place);
+  };
+
+  const clearPlace = () => {
+    setSelected(null);
+    setQuery('');
+    setResults([]);
+    setSearchMsg('');
+    onPlaceSelect?.(null);
   };
 
   return (
-    <div className="map-shell">
+    <div className={`map-shell ${picking ? 'is-picking' : ''}`}>
       <div ref={hostRef} className="map-host" />
+
+      <div className="map-search-wrap">
+        <form className="map-search" onSubmit={runSearch} role="search">
+          <input
+            className="map-search-input"
+            type="search"
+            value={query}
+            placeholder="Search for a place…"
+            aria-label="Search for a place"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          <button type="submit" className="map-btn accent" disabled={searching}>
+            {searching ? '…' : 'Search'}
+          </button>
+        </form>
+        {selected && (
+          <div className="search-anchor">
+            <span>Wi-Fi near {selected.label}</span>
+            <button type="button" onClick={clearPlace} aria-label="Clear place">
+              ×
+            </button>
+          </div>
+        )}
+        {(results.length > 0 || searchMsg) && (
+          <div className="search-results">
+            {results.map((place) => (
+              <button
+                key={`${place.lat},${place.lng}`}
+                type="button"
+                className="search-result"
+                onClick={() => choosePlace(place)}
+              >
+                {place.label}
+              </button>
+            ))}
+            {searchMsg && <span className="search-msg">{searchMsg}</span>}
+          </div>
+        )}
+      </div>
 
       <div className="map-hud">
         <div className="map-hud-top">
@@ -370,7 +617,9 @@ function HeatMap({
             <span>Fair</span>
             <span>Great</span>
           </div>
-          <span className="map-legend-note">3 km diameter per test · stronger colour = more tests</span>
+          <span className="map-legend-note">
+            2–10 km radius by distance moved since last test · colour = average quality · land only
+          </span>
         </div>
 
         {points.length === 0 && (

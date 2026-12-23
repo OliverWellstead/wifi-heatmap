@@ -16,6 +16,8 @@ export type SnapshotPoint = {
   l: number;
   n: number;
   ts: number;
+  /** Heat radius in km (1–5). */
+  r: number;
 };
 
 export type RecentTest = {
@@ -56,6 +58,24 @@ export type TestResult = {
   lng: number | null;
 };
 
+export type WifiSpot = {
+  id: string;
+  ts: number;
+  name: string;
+  password: string | null;
+  place: string | null;
+  lat: number;
+  lng: number;
+};
+
+export type WifiSpotInput = {
+  name: string;
+  password?: string | null;
+  place?: string | null;
+  lat: number;
+  lng: number;
+};
+
 export type SaveInput = {
   downloadMbps: number;
   latencyMs: number;
@@ -63,6 +83,7 @@ export type SaveInput = {
   lat?: number | null;
   lng?: number | null;
   connection?: string | null;
+  radiusKm?: number | null;
 };
 
 export function emptySnapshot(requestedStart: number): Snapshot {

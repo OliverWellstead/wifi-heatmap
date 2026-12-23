@@ -23,28 +23,46 @@ export function meanAbsoluteDelta(values: number[]): number {
 /**
  * Sends a handful of empty requests and keeps the round-trip times.
  * The first request is discarded: it pays for DNS + TLS setup.
+ * A slow probe is skipped instead of failing the whole test, and whatever
+ * round trips did finish are still used.
  */
-export async function measureLatency(samples = 7): Promise<{
+export async function measureLatency(
+  samples = 7,
+  options: { probeTimeoutMs?: number; totalTimeoutMs?: number } = {},
+): Promise<{
   latency: number;
   jitter: number;
   samples: number[];
 }> {
+  const probeTimeoutMs = options.probeTimeoutMs ?? 3500;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 14_000;
+  const deadline = performance.now() + totalTimeoutMs;
   const roundTrips: number[] = [];
 
   for (let index = 0; index < samples; index++) {
+    if (performance.now() >= deadline) break;
     const started = performance.now();
-    const response = await fetch(`/api/ping?t=${Math.random().toString(36).slice(2)}`, {
-      cache: 'no-store',
-    });
-    if (!response.ok) throw new Error(`Latency probe failed (${response.status})`);
-    roundTrips.push(performance.now() - started);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), probeTimeoutMs);
+    try {
+      const response = await fetch(`/api/ping?t=${Math.random().toString(36).slice(2)}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (response.ok) roundTrips.push(performance.now() - started);
+    } catch {
+      /* A dropped or slow probe is skipped; the remaining probes still count. */
+    } finally {
+      window.clearTimeout(timer);
+    }
     if (index < samples - 1) await sleep(45);
   }
 
-  const usable = roundTrips.slice(1);
+  const usable = roundTrips.length > 1 ? roundTrips.slice(1) : roundTrips;
+  if (usable.length === 0) throw new Error('Latency probes did not get a reply.');
   return {
     latency: median(usable),
-    jitter: meanAbsoluteDelta(usable),
+    jitter: usable.length > 1 ? meanAbsoluteDelta(usable) : 0,
     samples: roundTrips,
   };
 }
@@ -101,12 +119,15 @@ export async function measureDownload(
             });
           }
         }
-      } catch (error) {
-        if (!timedOut || received < 50_000) throw error;
+      } catch {
+        // A timeout keeps the bytes that already arrived, however few.
+        if (!timedOut) throw new Error('The download stream stopped early.');
       }
     }
   } catch (error) {
-    if (!timedOut || received === 0) {
+    if (timedOut && received > 0) {
+      /* Use the partial transfer instead of dropping the whole test. */
+    } else {
       if (timedOut) throw new Error('The download test timed out.');
       throw error;
     }
@@ -123,7 +144,11 @@ export async function measureDownload(
 }
 
 /** Coarse location: network-based, no GPS lock needed, battery friendly. */
-export function getApproxLocation(): Promise<Coords> {
+export function getApproxLocation(
+  options: { maximumAge?: number; timeout?: number } = {},
+): Promise<Coords> {
+  const maximumAge = options.maximumAge ?? 300_000;
+  const timeout = options.timeout ?? 15_000;
   return new Promise((resolve, reject) => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       reject(new Error('This browser cannot share a location.'));
@@ -137,9 +162,26 @@ export function getApproxLocation(): Promise<Coords> {
     navigator.geolocation.getCurrentPosition(
       (position) => resolve({ lat: position.coords.latitude, lng: position.coords.longitude }),
       (error) => reject(error),
-      { enableHighAccuracy: false, timeout: 12_000, maximumAge: 300_000 },
+      { enableHighAccuracy: false, timeout, maximumAge },
     );
   });
+}
+
+/** Great-circle distance in km between two points. */
+export function distanceKm(a: Coords, b: Coords): number {
+  const toRad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * toRad;
+  const dLng = (b.lng - a.lng) * toRad;
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(a.lat * toRad) * Math.cos(b.lat * toRad) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** Heat radius in km: moved distance clamped to 2–10 km. */
+export function radiusForMove(movedKm: number | null): number {
+  if (movedKm == null || !Number.isFinite(movedKm)) return 2;
+  return Math.min(10, Math.max(2, movedKm));
 }
 
 export function locationErrorMessage(error: unknown): string {

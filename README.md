@@ -10,15 +10,24 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Missing windows are filled**: if the selected window has no mapped tests, the map uses the
   nearest window that does and says so in the UI. With no data at all, the map is empty.
 - **Periodic tests**: seven latency probes plus a ~3 MB streamed download, on a 1 min / 5 min /
-  15 min / 1 hr schedule (default 5 min). Background tabs pause and resume when visible.
+  15 min / 1 hr schedule (default 1 min). Background tabs pause and resume when visible.
 - **Shared map**: every located test is stored server-side and read by all clients, refreshed every
-  15 seconds. Metrics vary by window, not by a rolling time filter.
+  15 seconds. Metrics vary by window, not by a rolling time filter. Heat is wider (2–10 km radius
+  by distance moved) and clipped to land so it does not paint the sea.
+- **Weak links still count**: slow probes are skipped, a timed-out download keeps the bytes that
+  arrived, and a test with no usable reply is still stored at a very low score. Location lookup
+  runs alongside the test and falls back to a cached or last shared position.
+- **Place search and free Wi-Fi finder**: search any place (OpenStreetMap Nominatim) to move the
+  map and sort community-logged free Wi-Fi spots by distance. Anyone can add a spot with a network
+  name, optional password and optional place name; spots are public.
+- **Social preview**: `public/og.png` is served as the Open Graph and Twitter card image.
 - **Keyless**: plain OpenStreetMap tiles (no map key), browser geolocation (no key), longitude-based
   local time (no timezone key), and an optional Postgres URL (not an API key).
 - **No demo data**: nothing is seeded or faked. Without a database, results exist only in memory for
   the current server process and the map starts empty.
-- **Anonymous by design**: no accounts, cookies, device IDs or IPs stored. Location is optional,
-  coarse (network-based, no GPS) and rounded to **2 decimals (~1 km)** on the server.
+- **Anonymous by design**: no accounts, cookies, device IDs or IPs stored. Location sharing is on
+  by default (the browser asks for permission), but it is optional, coarse (network-based, no GPS)
+  and rounded to **2 decimals (~1 km)** on the server.
 - **Server-side scoring**: the browser posts raw metrics; the server recomputes the 0–100 score
   (speed 45%, latency 35%, jitter 20%) and validates + rate-limits submissions.
 
@@ -81,7 +90,9 @@ query) is enough to keep it small.
 | `GET /api/ping` | Empty 204 response used to measure round-trip latency. |
 | `GET /api/throughput?bytes=N` | Streams incompressible random bytes (32 KB–8 MB) for the download test. |
 | `GET /api/results?time=0\|4\|8\|12\|16\|20` | Heat points, bucket availability, recent tests and stats for one 4-hour window. |
-| `POST /api/results` | Stores one test. Body: `{ downloadMbps, latencyMs, jitterMs, lat?, lng?, connection? }`. |
+| `POST /api/results` | Stores one test. Body: `{ downloadMbps, latencyMs, jitterMs, lat?, lng?, radiusKm?, connection? }`. |
+| `GET /api/wifi` | Community-logged free Wi-Fi spots. |
+| `POST /api/wifi` | Adds a free Wi-Fi spot. Body: `{ name, password?, place?, lat, lng }`. |
 
 `POST` is limited to 40 tests per minute per address and payloads under 4 KB. The results payload
 includes `requestedStart`, `usedStart`, `filledFrom` and `buckets`, so clients can show which
@@ -100,6 +111,16 @@ create table if not exists measurements (
   jitter_ms real not null,
   quality smallint not null check (quality between 0 and 100),
   connection text
+);
+
+create table if not exists wifi_spots (
+  id bigserial primary key,
+  created_at timestamptz not null default now(),
+  name text not null,
+  password text,
+  place text,
+  lat double precision not null,
+  lng double precision not null
 );
 ```
 

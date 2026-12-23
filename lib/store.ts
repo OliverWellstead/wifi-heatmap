@@ -8,6 +8,8 @@ import type {
   SnapshotStats,
   TestResult,
   TimeBucket,
+  WifiSpot,
+  WifiSpotInput,
 } from './types';
 import { BUCKET_HOURS, TIME_STARTS } from './types';
 
@@ -23,10 +25,22 @@ const SCHEMA = `
     latency_ms real not null,
     jitter_ms real not null,
     quality smallint not null check (quality between 0 and 100),
-    connection text
+    connection text,
+    radius_km real
   );
+  alter table measurements add column if not exists radius_km real;
   create index if not exists measurements_created_at_idx on measurements (created_at desc);
   create index if not exists measurements_geo_idx on measurements (lat, lng);
+  create table if not exists wifi_spots (
+    id bigserial primary key,
+    created_at timestamptz not null default now(),
+    name text not null,
+    password text,
+    place text,
+    lat double precision not null,
+    lng double precision not null
+  );
+  create index if not exists wifi_spots_created_at_idx on wifi_spots (created_at desc);
 `;
 
 /**
@@ -51,7 +65,8 @@ const POINTS_SQL = `
          round(avg(download_mbps)::numeric, 1)::float8 as d,
          round(avg(latency_ms)::numeric, 1)::float8 as l,
          count(*)::int as n,
-         (max(extract(epoch from created_at)) * 1000)::float8 as ts
+         (max(extract(epoch from created_at)) * 1000)::float8 as ts,
+         round(avg(coalesce(radius_km, 1))::numeric, 2)::float8 as r
   from measurements
   where created_at > now() - ($1::int * interval '1 day')
     and lat is not null and lng is not null
@@ -94,7 +109,8 @@ type Row = {
   latencyMs: number;
   jitterMs: number;
   quality: number;
-  connection: string | null;
+      connection: string | null;
+    radiusKm: number | null;
 };
 
 type Cell = {
@@ -103,6 +119,7 @@ type Cell = {
   qSum: number;
   dSum: number;
   lSum: number;
+  rSum: number;
   n: number;
   ts: number;
 };
@@ -197,10 +214,16 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
         latency_ms real not null,
         jitter_ms real not null,
         quality integer not null check (quality between 0 and 100),
-        connection text
+        connection text,
+        radius_km real
       )`,
     )
     .run();
+  try {
+    await db.prepare('alter table measurements add column radius_km real').run();
+  } catch {
+    // Column already exists.
+  }
   await db
     .prepare(
       'create index if not exists measurements_created_at_idx on measurements (created_at desc)',
@@ -208,6 +231,22 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
     .run();
   await db
     .prepare('create index if not exists measurements_geo_idx on measurements (lat, lng)')
+    .run();
+  await db
+    .prepare(
+      `create table if not exists wifi_spots (
+        id integer primary key autoincrement,
+        created_at integer not null,
+        name text not null,
+        password text,
+        place text,
+        lat real not null,
+        lng real not null
+      )`,
+    )
+    .run();
+  await db
+    .prepare('create index if not exists wifi_spots_created_at_idx on wifi_spots (created_at desc)')
     .run();
   d1SchemaReady = true;
 }
@@ -274,7 +313,8 @@ async function d1Snapshot(db: D1DatabaseLike, requestedStart: number): Promise<S
                 round(avg(download_mbps), 1) as d,
                 round(avg(latency_ms), 1) as l,
                 count(*) as n,
-                max(created_at) as ts
+                max(created_at) as ts,
+                round(avg(coalesce(radius_km, 1)), 2) as r
          from measurements
          where created_at > ? and lat is not null and lng is not null
            and ${D1_BUCKET_SQL} = ?
@@ -333,6 +373,8 @@ async function d1Snapshot(db: D1DatabaseLike, requestedStart: number): Promise<S
 
 const MEMORY: Row[] = [];
 let memoryId = 1;
+const WIFI_MEMORY: WifiSpot[] = [];
+let wifiMemoryId = 1;
 
 /* ------------------------------------------------------------------ */
 /* Writes                                                              */
@@ -353,6 +395,10 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
   const latencyMs = roundTo(input.latencyMs, 2);
   const jitterMs = roundTo(input.jitterMs, 2);
   const connection = input.connection ? input.connection.slice(0, 24) : null;
+  const radiusKm =
+    input.radiusKm != null && Number.isFinite(input.radiusKm)
+      ? Math.min(10, Math.max(1, input.radiusKm))
+      : null;
 
   const d1 = await getD1();
   if (d1) {
@@ -361,11 +407,11 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
       const ts = Date.now();
       const row = await d1
         .prepare(
-          `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection)
-           values (?, ?, ?, ?, ?, ?, ?, ?)
+          `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection, radius_km)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?)
            returning id`,
         )
-        .bind(ts, lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection)
+        .bind(ts, lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection, radiusKm)
         .first<{ id: number | string }>();
       return { id: String(row?.id ?? ts), ts, downloadMbps, latencyMs, jitterMs, quality, lat, lng };
     } catch (error) {
@@ -377,10 +423,10 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
   if (pool) {
     try {
       const { rows } = await pool.query<{ id: string; ts: number }>(
-        `insert into measurements (lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        `insert into measurements (lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection, radius_km)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          returning id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts`,
-        [lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection],
+        [lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection, radiusKm],
       );
       return {
         id: rows[0].id,
@@ -409,10 +455,141 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
     jitterMs,
     quality,
     connection,
+    radiusKm,
   });
   if (MEMORY.length > 5000) MEMORY.splice(0, MEMORY.length - 5000);
 
   return { id, ts, downloadMbps, latencyMs, jitterMs, quality, lat, lng };
+}
+
+/* ------------------------------------------------------------------ */
+/* Free Wi-Fi spots                                                    */
+/* ------------------------------------------------------------------ */
+
+type WifiRow = {
+  id: string | number;
+  ts: number;
+  name: string;
+  password: string | null;
+  place: string | null;
+  lat: number;
+  lng: number;
+};
+
+function normalizeSpotText(value: string | null | undefined, max: number): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, max);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export async function getWifiSpots(): Promise<WifiSpot[]> {
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const result = await d1
+        .prepare(
+          `select cast(id as text) as id, created_at as ts, name, password, place,
+                  round(lat, 4) as lat, round(lng, 4) as lng
+           from wifi_spots
+           order by created_at desc
+           limit 2000`,
+        )
+        .all<Record<string, unknown>>();
+      return result.results.map(toWifiSpot);
+    } catch (error) {
+      console.error('[signal] d1 wifi read failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `select id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts,
+                name, password, place, round(lat::numeric, 4)::float8 as lat,
+                round(lng::numeric, 4)::float8 as lng
+         from wifi_spots
+         order by created_at desc
+         limit 2000`,
+      );
+      return rows.map(toWifiSpot);
+    } catch (error) {
+      console.error('[signal] wifi query failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  return [...WIFI_MEMORY].sort((a, b) => b.ts - a.ts);
+}
+
+export async function saveWifiSpot(input: WifiSpotInput): Promise<WifiSpot> {
+  const name = normalizeSpotText(input.name, 60) ?? '';
+  if (!name) throw new Error('Wi-Fi name is required');
+  const password = normalizeSpotText(input.password, 100);
+  const place = normalizeSpotText(input.place, 80);
+  const lat = roundTo(input.lat, 4);
+  const lng = roundTo(input.lng, 4);
+  const ts = Date.now();
+
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const row = await d1
+        .prepare(
+          `insert into wifi_spots (created_at, name, password, place, lat, lng)
+           values (?, ?, ?, ?, ?, ?)
+           returning id`,
+        )
+        .bind(ts, name, password, place, lat, lng)
+        .first<{ id: number | string }>();
+      return { id: String(row?.id ?? ts), ts, name, password, place, lat, lng };
+    } catch (error) {
+      console.error('[signal] d1 wifi write failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<{ id: string; ts: number }>(
+        `insert into wifi_spots (name, password, place, lat, lng)
+         values ($1, $2, $3, $4, $5)
+         returning id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts`,
+        [name, password, place, lat, lng],
+      );
+      return {
+        id: rows[0].id,
+        ts: Number(rows[0].ts),
+        name,
+        password,
+        place,
+        lat,
+        lng,
+      };
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const spot: WifiSpot = { id: String(wifiMemoryId++), ts, name, password, place, lat, lng };
+  WIFI_MEMORY.push(spot);
+  if (WIFI_MEMORY.length > 2000) WIFI_MEMORY.splice(0, WIFI_MEMORY.length - 2000);
+  return spot;
+}
+
+function toWifiSpot(row: Record<string, unknown>): WifiSpot {
+  return {
+    id: String(row.id),
+    ts: Number(row.ts),
+    name: String(row.name ?? ''),
+    password: row.password == null ? null : String(row.password),
+    place: row.place == null ? null : String(row.place),
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -499,6 +676,7 @@ function toPoint(row: Record<string, unknown>): SnapshotPoint {
     l: Number(row.l),
     n: Number(row.n),
     ts: Number(row.ts),
+    r: Number(row.r ?? 1),
   };
 }
 
@@ -539,11 +717,12 @@ function memorySnapshot(requestedStart: number): Snapshot {
     const lng = roundTo(row.lng, 2);
     const key = `${lat},${lng}`;
     const cells = cellsByBucket.get(bucket) ?? new Map<string, Cell>();
-    const cell = cells.get(key) ?? { lat, lng, qSum: 0, dSum: 0, lSum: 0, n: 0, ts: 0 };
+    const cell = cells.get(key) ?? { lat, lng, qSum: 0, dSum: 0, lSum: 0, rSum: 0, n: 0, ts: 0 };
 
     cell.qSum += row.quality;
     cell.dSum += row.downloadMbps;
     cell.lSum += row.latencyMs;
+    cell.rSum += row.radiusKm ?? 1;
     cell.n += 1;
     cell.ts = Math.max(cell.ts, row.ts);
     cells.set(key, cell);
@@ -591,6 +770,7 @@ function memorySnapshot(requestedStart: number): Snapshot {
       l: roundTo(cell.lSum / cell.n, 1),
       n: cell.n,
       ts: cell.ts,
+      r: roundTo(cell.rSum / cell.n, 2),
     }))
     .sort((a, b) => b.n - a.n);
 

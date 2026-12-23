@@ -80,8 +80,9 @@ export async function POST(request: Request) {
       ? value
       : null;
 
-  const downloadMbps = num(input.downloadMbps, 0.02, 100_000);
-  const latencyMs = num(input.latencyMs, 0.4, 120_000);
+  // Very low values are valid: a barely working link still deserves a point.
+  const downloadMbps = num(input.downloadMbps, 0.001, 100_000);
+  const latencyMs = num(input.latencyMs, 0.05, 120_000);
   const jitterMs = num(input.jitterMs, 0, 120_000);
 
   if (downloadMbps === null || latencyMs === null || jitterMs === null) {
@@ -107,6 +108,8 @@ export async function POST(request: Request) {
       ? input.connection.slice(0, 24).replace(/[^\w .+-]/g, '')
       : null;
 
+  const radiusKm = num(input.radiusKm, 1, 10);
+
   try {
     const result = await saveMeasurement({
       downloadMbps,
@@ -115,6 +118,7 @@ export async function POST(request: Request) {
       lat,
       lng,
       connection,
+      radiusKm,
     });
     return Response.json(
       { ok: true, result },
