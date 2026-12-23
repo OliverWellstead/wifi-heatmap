@@ -1,13 +1,3 @@
-export const BUCKET_HOURS = 4;
-
-/** Start hours of the six 4-hour windows in a day. */
-export const TIME_STARTS: number[] = [0, 4, 8, 12, 16, 20];
-
-export type TimeBucket = {
-  start: number;
-  tests: number;
-};
-
 export type SnapshotPoint = {
   lat: number;
   lng: number;
@@ -16,7 +6,7 @@ export type SnapshotPoint = {
   l: number;
   n: number;
   ts: number;
-  /** Heat radius in km (1–5). */
+  /** Heat radius in km (2–10). */
   r: number;
 };
 
@@ -37,10 +27,6 @@ export type SnapshotStats = {
 };
 
 export type Snapshot = {
-  requestedStart: number;
-  usedStart: number | null;
-  filledFrom: number | null;
-  buckets: TimeBucket[];
   points: SnapshotPoint[];
   recent: RecentTest[];
   stats: SnapshotStats;
@@ -86,12 +72,8 @@ export type SaveInput = {
   radiusKm?: number | null;
 };
 
-export function emptySnapshot(requestedStart: number): Snapshot {
+export function emptySnapshot(): Snapshot {
   return {
-    requestedStart,
-    usedStart: null,
-    filledFrom: null,
-    buckets: TIME_STARTS.map((start) => ({ start, tests: 0 })),
     points: [],
     recent: [],
     stats: { tests: 0, avgDownload: 0, avgLatency: 0, medianQuality: 0 },

@@ -337,7 +337,8 @@ function HeatMap({
         );
 
         markerLayer.clearLayers();
-        if (map.getZoom() >= 4 && allPoints.length > 0) {
+        // Dots only show when zoomed in; far out the heat alone is shown.
+        if (map.getZoom() >= 6 && allPoints.length > 0) {
           for (const point of allPoints.slice(0, 700)) {
             if (!padded.contains([point.lat, point.lng])) continue;
             const color = qualityColor(point.q);
@@ -624,7 +625,7 @@ function HeatMap({
 
         {points.length === 0 && (
           <div className="map-empty">
-            <strong>No points in this window yet</strong>
+            <strong>No mapped points yet</strong>
             <span>Run a test with location sharing on to add the first point.</span>
           </div>
         )}

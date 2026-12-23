@@ -15,15 +15,8 @@ import {
   type Coords,
 } from '@/lib/measure';
 import { computeQuality, gradeOf, roundTo, verdictOf } from '@/lib/quality';
-import {
-  formatCount,
-  formatCountdown,
-  timeAgo,
-  timeTabLabel,
-  timeWindowLabel,
-} from '@/lib/format';
-import { TIME_STARTS } from '@/lib/types';
-import type { Snapshot, TestResult, TimeBucket, WifiSpot } from '@/lib/types';
+import { formatCount, formatCountdown, timeAgo } from '@/lib/format';
+import type { Snapshot, TestResult, WifiSpot } from '@/lib/types';
 
 const TEST_BYTES = 3_000_000;
 
@@ -39,7 +32,6 @@ type LiveMetrics = Partial<Pick<TestResult, 'downloadMbps' | 'latencyMs' | 'jitt
 
 export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [snapshot, setSnapshot] = useState<Snapshot>(initial);
-  const [timeStart, setTimeStart] = useState<number>(initial.requestedStart);
   const [loading, setLoading] = useState(false);
 
   const [phase, setPhase] = useState<Phase>('idle');
@@ -72,7 +64,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     null,
   );
 
-  const timeRef = useRef<number>(initial.requestedStart);
   const requestIdRef = useRef(0);
   const runningRef = useRef(false);
   const autoRef = useRef(auto);
@@ -82,7 +73,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const geoRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
   const loadRef = useRef<() => Promise<void>>(async () => {});
   const startedRef = useRef(false);
-  const alignedRef = useRef(false);
   const focusIdRef = useRef(0);
 
   /* ---------------------------------------------------------------- */
@@ -94,7 +84,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (spinner) setLoading(true);
 
     try {
-      const response = await fetch(`/api/results?time=${timeRef.current}`, {
+      const response = await fetch('/api/results', {
         cache: 'no-store',
       });
       if (!response.ok) return;
@@ -110,18 +100,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   useEffect(() => {
     loadRef.current = () => loadSnapshot();
-  }, [loadSnapshot]);
-
-  /* Start on the viewer's own local window, which can differ from the server. */
-  useEffect(() => {
-    if (alignedRef.current) return;
-    alignedRef.current = true;
-    const localStart = Math.floor(new Date().getHours() / 4) * 4;
-    if (localStart !== timeRef.current) {
-      timeRef.current = localStart;
-      setTimeStart(localStart);
-      void loadSnapshot(true);
-    }
   }, [loadSnapshot]);
 
   useEffect(() => {
@@ -462,13 +440,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     }
   };
 
-  const changeTime = (start: number) => {
-    if (start === timeStart) return;
-    setTimeStart(start);
-    timeRef.current = start;
-    void loadSnapshot(true);
-  };
-
   const toggleShare = useCallback(async () => {
     if (shareRef.current) {
       shareRef.current = false;
@@ -503,8 +474,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   const qualityValue = last?.quality ?? null;
   const grade = qualityValue == null ? null : gradeOf(qualityValue);
-
-  const displayedStart = snapshot.usedStart ?? snapshot.requestedStart;
 
   const phaseText = useMemo(() => {
     void clock;
@@ -563,7 +532,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           <div className="topbar-right">
             <span className="live-pill">
               <span className="pulse-dot" />
-              {formatCount(snapshot.stats.tests)} mapped · {timeTabLabel(displayedStart)}
+              {formatCount(snapshot.stats.tests)} mapped · all time
             </span>
           </div>
         </div>
@@ -578,13 +547,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             </h1>
             <p className="lede">
               Leave this page open. It measures download speed, latency and jitter, then paints
-              each result onto a shared heatmap. Pick a four-hour window to see how the network
-              changes across the day.
+              each result onto a shared heatmap. All results show together.
             </p>
             <div className="hero-notes">
               <span>~3 MB per test</span>
               <span>every {intervalLabel}</span>
-              <span>4-hour local windows</span>
+              <span>all results together</span>
               <span>pauses in background tabs</span>
             </div>
           </div>
@@ -596,22 +564,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               <div className="panel-title">
                 <h2>Shared heatmap</h2>
                 <p className="panel-sub">
-                  {timeWindowLabel(displayedStart)} local time · last 7 days ·{' '}
-                  {formatCount(snapshot.stats.tests)} mapped
+                  All time · {formatCount(snapshot.stats.tests)} mapped
                 </p>
-              </div>
-              <div className="panel-tools">
-                {snapshot.filledFrom !== null && (
-                  <span
-                    className="chip amber"
-                    title={`No mapped tests in ${timeWindowLabel(
-                      snapshot.requestedStart,
-                    )} — using the nearest window that has data.`}
-                  >
-                    filled · {timeTabLabel(snapshot.filledFrom)}
-                  </span>
-                )}
-                <TimeTabs value={timeStart} buckets={snapshot.buckets} onChange={changeTime} />
               </div>
             </header>
 
@@ -619,7 +573,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               points={snapshot.points}
               me={share ? me : null}
               loading={loading}
-              focusKey={snapshot.usedStart ?? timeStart}
+              focusKey={snapshot.stats.tests}
               wifiSpots={wifiSpots}
               focusRequest={focusRequest}
               onPlaceSelect={setPlaceAnchor}
@@ -834,42 +788,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 /* ------------------------------------------------------------------ */
 /* Small pieces                                                        */
 /* ------------------------------------------------------------------ */
-
-function TimeTabs({
-  value,
-  buckets,
-  onChange,
-}: {
-  value: number;
-  buckets: TimeBucket[];
-  onChange: (start: number) => void;
-}) {
-  const counts = new Map(buckets.map((bucket) => [bucket.start, bucket.tests]));
-
-  return (
-    <div className="time-tabs" role="tablist" aria-label="Time of day">
-      {TIME_STARTS.map((start) => {
-        const count = counts.get(start) ?? 0;
-        return (
-          <button
-            key={start}
-            type="button"
-            role="tab"
-            aria-selected={value === start}
-            className={`time-tab ${value === start ? 'is-active' : ''}`}
-            onClick={() => onChange(start)}
-            title={`${timeWindowLabel(start)} local time — ${count} mapped test${
-              count === 1 ? '' : 's'
-            }`}
-          >
-            {timeTabLabel(start)}
-            <i className={count > 0 ? 'has-data' : ''} aria-hidden="true" />
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 function Countdown({ until }: { until: number | null }) {
   const [label, setLabel] = useState('');

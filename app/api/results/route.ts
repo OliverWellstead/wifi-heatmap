@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { getSnapshot, saveMeasurement } from '@/lib/store';
-import { TIME_STARTS } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -30,18 +29,9 @@ function allow(key: string): boolean {
   return true;
 }
 
-function currentStart(): number {
-  return Math.floor(new Date().getHours() / 4) * 4;
-}
-
-export async function GET(request: Request) {
-  const url = new URL(request.url);
-  const raw = url.searchParams.get('time');
-  const parsed = raw === null ? Number.NaN : Number(raw);
-  const start = TIME_STARTS.includes(parsed) ? parsed : currentStart();
-
+export async function GET() {
   try {
-    const snapshot = await getSnapshot(start);
+    const snapshot = await getSnapshot();
     return Response.json(snapshot, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('[signal] GET /api/results failed', error);

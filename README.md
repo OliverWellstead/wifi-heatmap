@@ -3,17 +3,15 @@
 Open the site on any device and it keeps measuring the connection — download speed, latency and
 jitter — then contributes the result to a shared Wi-Fi quality heatmap that every visitor sees.
 
-- **Time-of-day map**: the six **4-hour windows** (00–04, 04–08, 08–12, 12–16, 16–20, 20–24) each
-  have their own heatmap. A measurement is placed in the window matching the **local time at its
-  own location**, derived from its longitude (`UTC hour + longitude / 15`) — no timezone database,
-  service or API key.
-- **Missing windows are filled**: if the selected window has no mapped tests, the map uses the
-  nearest window that does and says so in the UI. With no data at all, the map is empty.
+- **One map, all data**: every mapped test ever stored is shown at once on one heatmap. There are
+  no time-of-day windows or timezone filters. The map starts empty when no mapped data exists.
+- **Dots when zoomed in**: point dots show only when zoomed in (zoom 6 and above). When zoomed
+  out, the map shows only the heat layer.
 - **Periodic tests**: seven latency probes plus a ~3 MB streamed download, on a 1 min / 5 min /
   15 min / 1 hr schedule (default 1 min). Background tabs pause and resume when visible.
 - **Shared map**: every located test is stored server-side and read by all clients, refreshed every
-  15 seconds. Metrics vary by window, not by a rolling time filter. Heat is wider (2–10 km radius
-  by distance moved) and clipped to land so it does not paint the sea.
+  15 seconds. Heat is wider (2–10 km radius by distance moved) and clipped to land so it does not
+  paint the sea.
 - **Weak links still count**: slow probes are skipped, a timed-out download keeps the bytes that
   arrived, and a test with no usable reply is still stored at a very low score. Location lookup
   runs alongside the test and falls back to a cached or last shared position.
@@ -21,8 +19,8 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
   map and sort community-logged free Wi-Fi spots by distance. Anyone can add a spot with a network
   name, optional password and optional place name; spots are public.
 - **Social preview**: `public/og.png` is served as the Open Graph and Twitter card image.
-- **Keyless**: plain OpenStreetMap tiles (no map key), browser geolocation (no key), longitude-based
-  local time (no timezone key), and an optional Postgres URL (not an API key).
+- **Keyless**: plain OpenStreetMap tiles (no map key), browser geolocation (no key), and an
+  optional Postgres URL (not an API key).
 - **No demo data**: nothing is seeded or faked. Without a database, results exist only in memory for
   the current server process and the map starts empty.
 - **Anonymous by design**: no accounts, cookies, device IDs or IPs stored. Location sharing is on
@@ -79,7 +77,7 @@ A `DATABASE_URL` secret is optional on Workers: Postgres is used on Node hosts a
 while the D1 binding is used whenever it is present. Local `next dev` still uses Postgres via
 `DATABASE_URL` in `.env.local`.
 
-The table grows by one row per test. Reads only ever look back 7 days, so a periodic
+The table grows by one row per test. Reads cover all rows, so a periodic
 `delete from measurements where created_at < now() - interval '30 days';` (cron or a Neon scheduled
 query) is enough to keep it small.
 
@@ -89,14 +87,12 @@ query) is enough to keep it small.
 | --- | --- |
 | `GET /api/ping` | Empty 204 response used to measure round-trip latency. |
 | `GET /api/throughput?bytes=N` | Streams incompressible random bytes (32 KB–8 MB) for the download test. |
-| `GET /api/results?time=0\|4\|8\|12\|16\|20` | Heat points, bucket availability, recent tests and stats for one 4-hour window. |
+| `GET /api/results` | All-time heat points, recent tests and stats. |
 | `POST /api/results` | Stores one test. Body: `{ downloadMbps, latencyMs, jitterMs, lat?, lng?, radiusKm?, connection? }`. |
 | `GET /api/wifi` | Community-logged free Wi-Fi spots. |
 | `POST /api/wifi` | Adds a free Wi-Fi spot. Body: `{ name, password?, place?, lat, lng }`. |
 
-`POST` is limited to 40 tests per minute per address and payloads under 4 KB. The results payload
-includes `requestedStart`, `usedStart`, `filledFrom` and `buckets`, so clients can show which
-windows have data and when a window has been filled.
+`POST` is limited to 40 tests per minute per address and payloads under 4 KB.
 
 ## Schema
 
@@ -129,10 +125,8 @@ create table if not exists wifi_spots (
 - This is a **browser speed test**, not a wireless survey. It measures the path from the device to
   the server, including the local Wi-Fi link, the ISP and the server. It cannot see signal strength
   or distinguish Wi-Fi from Ethernet.
-- Time-of-day uses **solar time from longitude**, not official time zones. DST and political
-  timezone boundaries can shift a test by up to an hour (occasionally more near borders).
-- Only tests that shared a location can be placed in a window. Anonymous tests are stored, but
-  they do not appear on the map or in window stats.
+- Only tests that shared a location appear on the map or in the stats. Anonymous tests are stored,
+  but they have no place to draw.
 - Throughput is capped by the device, the browser and the hosting region. Treat the score as a
   relative quality signal, not a certified measurement.
 - Latency is HTTP round-trip time over an existing connection; jitter is the mean absolute change

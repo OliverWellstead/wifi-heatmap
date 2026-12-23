@@ -5,14 +5,13 @@ import { emptySnapshot, type Snapshot } from '@/lib/types';
 export const dynamic = 'force-dynamic';
 
 export default async function HomePage() {
-  const start = Math.floor(new Date().getHours() / 4) * 4;
   let snapshot: Snapshot;
 
   try {
-    snapshot = await getSnapshot(start);
+    snapshot = await getSnapshot();
   } catch (error) {
     console.error('[signal] initial snapshot failed', error);
-    snapshot = emptySnapshot(start);
+    snapshot = emptySnapshot();
   }
 
   return <Dashboard initial={snapshot} />;

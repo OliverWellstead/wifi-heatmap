@@ -36,15 +36,3 @@ export function formatCountdown(ms: number): string {
   const seconds = total % 60;
   return `${minutes}:${seconds.toString().padStart(2, '0')}`;
 }
-
-/** e.g. "20:00–24:00" (midnight ends the day rather than wrapping to 00:00). */
-export function timeWindowLabel(start: number): string {
-  const end = (start + 4) % 24;
-  return `${String(start).padStart(2, '0')}:00–${String(end === 0 ? 24 : end).padStart(2, '0')}:00`;
-}
-
-/** Compact tab label, e.g. "20–24". */
-export function timeTabLabel(start: number): string {
-  const end = (start + 4) % 24;
-  return `${String(start).padStart(2, '0')}–${String(end === 0 ? 24 : end).padStart(2, '0')}`;
-}

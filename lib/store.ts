@@ -7,13 +7,9 @@ import type {
   SnapshotPoint,
   SnapshotStats,
   TestResult,
-  TimeBucket,
   WifiSpot,
   WifiSpotInput,
 } from './types';
-import { BUCKET_HOURS, TIME_STARTS } from './types';
-
-const RANGE_DAYS = 7;
 
 const SCHEMA = `
   create table if not exists measurements (
@@ -43,21 +39,6 @@ const SCHEMA = `
   create index if not exists wifi_spots_created_at_idx on wifi_spots (created_at desc);
 `;
 
-/**
- * Local time at the measurement location, approximated from longitude:
- * UTC hour + longitude / 15. No timezone database, service or API key.
- * Only rows with a longitude can be placed in a time-of-day window.
- */
-const BUCKET_SQL = `(floor(mod(extract(hour from created_at at time zone 'UTC')::numeric + lng::numeric / 15 + 24, 24) / ${BUCKET_HOURS}) * ${BUCKET_HOURS})::int`;
-
-const BUCKET_SUMMARY_SQL = `
-  select ${BUCKET_SQL} as bucket, count(*)::int as n
-  from measurements
-  where created_at > now() - ($1::int * interval '1 day')
-    and lat is not null and lng is not null
-  group by 1
-`;
-
 const POINTS_SQL = `
   select round(lat::numeric, 2)::float8 as lat,
          round(lng::numeric, 2)::float8 as lng,
@@ -68,9 +49,7 @@ const POINTS_SQL = `
          (max(extract(epoch from created_at)) * 1000)::float8 as ts,
          round(avg(coalesce(radius_km, 1))::numeric, 2)::float8 as r
   from measurements
-  where created_at > now() - ($1::int * interval '1 day')
-    and lat is not null and lng is not null
-    and ${BUCKET_SQL} = $2
+  where lat is not null and lng is not null
   group by 1, 2
   order by n desc
   limit 4000
@@ -82,9 +61,7 @@ const STATS_SQL = `
          coalesce(round(avg(latency_ms)::numeric, 1), 0)::float8 as avg_latency,
          coalesce(round((percentile_cont(0.5) within group (order by quality))::numeric), 0)::int as median_quality
   from measurements
-  where created_at > now() - ($1::int * interval '1 day')
-    and lat is not null and lng is not null
-    and ${BUCKET_SQL} = $2
+  where lat is not null and lng is not null
 `;
 
 const RECENT_SQL = `
@@ -95,7 +72,6 @@ const RECENT_SQL = `
          round(latency_ms::numeric, 1)::float8 as l,
          (lat is not null) as mapped
   from measurements
-  where created_at > now() - ($1::int * interval '1 day')
   order by created_at desc
   limit 12
 `;
@@ -251,59 +227,8 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
   d1SchemaReady = true;
 }
 
-/** Local solar hour from the unix-ms timestamp and longitude, in 4-hour buckets. */
-const D1_BUCKET_SQL = `cast(((cast(strftime('%H', created_at / 1000, 'unixepoch') as integer) + lng / 15.0 + 24) % 24) / 4 as integer) * 4`;
-
-async function d1Snapshot(db: D1DatabaseLike, requestedStart: number): Promise<Snapshot> {
+async function d1Snapshot(db: D1DatabaseLike): Promise<Snapshot> {
   await ensureD1Schema(db);
-  const start = normalizeStart(requestedStart);
-  const cutoff = Date.now() - RANGE_DAYS * 86_400_000;
-
-  const summary = await db
-    .prepare(
-      `select ${D1_BUCKET_SQL} as bucket, count(*) as n
-       from measurements
-       where created_at > ? and lat is not null and lng is not null
-       group by 1`,
-    )
-    .bind(cutoff)
-    .all<{ bucket: number; n: number }>();
-
-  const counts = new Map<number, number>();
-  for (const row of summary.results) counts.set(Number(row.bucket), Number(row.n));
-
-  const usedStart = chooseBucket(start, counts);
-  const buckets: TimeBucket[] = TIME_STARTS.map((bucketStart) => ({
-    start: bucketStart,
-    tests: counts.get(bucketStart) ?? 0,
-  }));
-
-  const recentPromise = db
-    .prepare(
-      `select cast(id as text) as id, created_at as ts, quality as q,
-              round(download_mbps, 1) as d, round(latency_ms, 1) as l,
-              (lat is not null) as mapped
-       from measurements
-       where created_at > ?
-       order by created_at desc
-       limit 12`,
-    )
-    .bind(cutoff)
-    .all<Record<string, unknown>>();
-
-  if (usedStart === null) {
-    const recent = await recentPromise;
-    return {
-      requestedStart: start,
-      usedStart: null,
-      filledFrom: null,
-      buckets,
-      points: [],
-      recent: recent.results.map(toRecent),
-      stats: emptyStats(),
-      storage: 'd1',
-    };
-  }
 
   const [pointsResult, statsResult, qualitiesResult, recentResult] = await Promise.all([
     db
@@ -316,13 +241,11 @@ async function d1Snapshot(db: D1DatabaseLike, requestedStart: number): Promise<S
                 max(created_at) as ts,
                 round(avg(coalesce(radius_km, 1)), 2) as r
          from measurements
-         where created_at > ? and lat is not null and lng is not null
-           and ${D1_BUCKET_SQL} = ?
+         where lat is not null and lng is not null
          group by 1, 2
          order by n desc
          limit 4000`,
       )
-      .bind(cutoff, usedStart)
       .all<Record<string, unknown>>(),
     db
       .prepare(
@@ -330,31 +253,28 @@ async function d1Snapshot(db: D1DatabaseLike, requestedStart: number): Promise<S
                 coalesce(round(avg(download_mbps), 1), 0) as avg_download,
                 coalesce(round(avg(latency_ms), 1), 0) as avg_latency
          from measurements
-         where created_at > ? and lat is not null and lng is not null
-           and ${D1_BUCKET_SQL} = ?`,
+         where lat is not null and lng is not null`,
       )
-      .bind(cutoff, usedStart)
       .all<Record<string, unknown>>(),
     db
-      .prepare(
-        `select quality as q
-         from measurements
-         where created_at > ? and lat is not null and lng is not null
-           and ${D1_BUCKET_SQL} = ?`,
-      )
-      .bind(cutoff, usedStart)
+      .prepare('select quality as q from measurements where lat is not null and lng is not null')
       .all<{ q: number }>(),
-    recentPromise,
+    db
+      .prepare(
+        `select cast(id as text) as id, created_at as ts, quality as q,
+                round(download_mbps, 1) as d, round(latency_ms, 1) as l,
+                (lat is not null) as mapped
+         from measurements
+         order by created_at desc
+         limit 12`,
+      )
+      .all<Record<string, unknown>>(),
   ]);
 
   const statRow = statsResult.results[0];
   const qualities = qualitiesResult.results.map((row) => Number(row.q)).sort((a, b) => a - b);
 
   return {
-    requestedStart: start,
-    usedStart,
-    filledFrom: usedStart === start ? null : usedStart,
-    buckets,
     points: pointsResult.results.map(toPoint),
     recent: recentResult.results.map(toRecent),
     stats: {
@@ -596,13 +516,11 @@ function toWifiSpot(row: Record<string, unknown>): WifiSpot {
 /* Reads                                                               */
 /* ------------------------------------------------------------------ */
 
-export async function getSnapshot(requestedStart: number): Promise<Snapshot> {
-  const start = normalizeStart(requestedStart);
-
+export async function getSnapshot(): Promise<Snapshot> {
   const d1 = await getD1();
   if (d1) {
     try {
-      return await d1Snapshot(d1, start);
+      return await d1Snapshot(d1);
     } catch (error) {
       console.error('[signal] d1 snapshot failed, falling back', error);
     }
@@ -612,46 +530,13 @@ export async function getSnapshot(requestedStart: number): Promise<Snapshot> {
 
   if (pool) {
     try {
-      const summary = await pool.query<{ bucket: number; n: number }>(BUCKET_SUMMARY_SQL, [
-        RANGE_DAYS,
-      ]);
-
-      const counts = new Map<number, number>();
-      for (const row of summary.rows) counts.set(Number(row.bucket), Number(row.n));
-
-      const usedStart = chooseBucket(start, counts);
-      const buckets: TimeBucket[] = TIME_STARTS.map((bucketStart) => ({
-        start: bucketStart,
-        tests: counts.get(bucketStart) ?? 0,
-      }));
-
-      const recentPromise = pool.query(RECENT_SQL, [RANGE_DAYS]);
-
-      if (usedStart === null) {
-        const recent = await recentPromise;
-        return {
-          requestedStart: start,
-          usedStart: null,
-          filledFrom: null,
-          buckets,
-          points: [],
-          recent: recent.rows.map(toRecent),
-          stats: emptyStats(),
-          storage: 'postgres',
-        };
-      }
-
       const [pointsResult, statsResult, recentResult] = await Promise.all([
-        pool.query(POINTS_SQL, [RANGE_DAYS, usedStart]),
-        pool.query(STATS_SQL, [RANGE_DAYS, usedStart]),
-        recentPromise,
+        pool.query(POINTS_SQL),
+        pool.query(STATS_SQL),
+        pool.query(RECENT_SQL),
       ]);
 
       return {
-        requestedStart: start,
-        usedStart,
-        filledFrom: usedStart === start ? null : usedStart,
-        buckets,
         points: pointsResult.rows.map(toPoint),
         recent: recentResult.rows.map(toRecent),
         stats: toStats(statsResult.rows[0]),
@@ -664,7 +549,7 @@ export async function getSnapshot(requestedStart: number): Promise<Snapshot> {
     }
   }
 
-  return memorySnapshot(start);
+  return memorySnapshot();
 }
 
 function toPoint(row: Record<string, unknown>): SnapshotPoint {
@@ -700,23 +585,17 @@ function toRecent(row: Record<string, unknown>): RecentTest {
   };
 }
 
-function memorySnapshot(requestedStart: number): Snapshot {
-  const cutoff = Date.now() - RANGE_DAYS * 86_400_000;
-  const rows = MEMORY.filter((row) => row.ts >= cutoff);
+function memorySnapshot(): Snapshot {
+  const rows = MEMORY;
 
-  const counts = new Map<number, number>();
-  const cellsByBucket = new Map<number, Map<string, Cell>>();
+  const cells = new Map<string, Cell>();
 
   for (const row of rows) {
     if (row.lat == null || row.lng == null) continue;
 
-    const bucket = bucketOf(row.ts, row.lng);
-    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
-
     const lat = roundTo(row.lat, 2);
     const lng = roundTo(row.lng, 2);
     const key = `${lat},${lng}`;
-    const cells = cellsByBucket.get(bucket) ?? new Map<string, Cell>();
     const cell = cells.get(key) ?? { lat, lng, qSum: 0, dSum: 0, lSum: 0, rSum: 0, n: 0, ts: 0 };
 
     cell.qSum += row.quality;
@@ -726,14 +605,7 @@ function memorySnapshot(requestedStart: number): Snapshot {
     cell.n += 1;
     cell.ts = Math.max(cell.ts, row.ts);
     cells.set(key, cell);
-    cellsByBucket.set(bucket, cells);
   }
-
-  const usedStart = chooseBucket(requestedStart, counts);
-  const buckets: TimeBucket[] = TIME_STARTS.map((start) => ({
-    start,
-    tests: counts.get(start) ?? 0,
-  }));
 
   const recent = [...rows]
     .sort((a, b) => b.ts - a.ts)
@@ -747,20 +619,6 @@ function memorySnapshot(requestedStart: number): Snapshot {
       mapped: row.lat != null,
     }));
 
-  if (usedStart === null) {
-    return {
-      requestedStart: normalizeStart(requestedStart),
-      usedStart: null,
-      filledFrom: null,
-      buckets,
-      points: [],
-      recent,
-      stats: emptyStats(),
-      storage: 'memory',
-    };
-  }
-
-  const cells = cellsByBucket.get(usedStart) ?? new Map<string, Cell>();
   const points: SnapshotPoint[] = [...cells.values()]
     .map((cell) => ({
       lat: cell.lat,
@@ -774,57 +632,21 @@ function memorySnapshot(requestedStart: number): Snapshot {
     }))
     .sort((a, b) => b.n - a.n);
 
-  const usedRows = rows.filter(
-    (row) => row.lat != null && row.lng != null && bucketOf(row.ts, row.lng) === usedStart,
-  );
+  const mappedRows = rows.filter((row) => row.lat != null && row.lng != null);
 
   const stats: SnapshotStats = {
-    tests: usedRows.length,
-    avgDownload: average(usedRows.map((row) => row.downloadMbps)),
-    avgLatency: average(usedRows.map((row) => row.latencyMs)),
-    medianQuality: median(usedRows.map((row) => row.quality).sort((a, b) => a - b)),
+    tests: mappedRows.length,
+    avgDownload: average(mappedRows.map((row) => row.downloadMbps)),
+    avgLatency: average(mappedRows.map((row) => row.latencyMs)),
+    medianQuality: median(mappedRows.map((row) => row.quality).sort((a, b) => a - b)),
   };
 
   return {
-    requestedStart: normalizeStart(requestedStart),
-    usedStart,
-    filledFrom: usedStart === normalizeStart(requestedStart) ? null : usedStart,
-    buckets,
     points,
     recent,
     stats,
     storage: 'memory',
   };
-}
-
-function normalizeStart(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  const hour = Math.min(23, Math.max(0, Math.floor(value)));
-  return Math.floor(hour / BUCKET_HOURS) * BUCKET_HOURS;
-}
-
-/** Local solar hour from the UTC timestamp and longitude, bucketed to 4 hours. */
-function bucketOf(ts: number, lng: number): number {
-  const utcHour = new Date(ts).getUTCHours();
-  const local = (((utcHour + lng / 15) % 24) + 24) % 24;
-  return Math.floor(local / BUCKET_HOURS) * BUCKET_HOURS;
-}
-
-/**
- * Returns the requested window when it has data, otherwise the nearest window
- * (previous before next) that does. Null when nothing in range has data.
- */
-function chooseBucket(requested: number, counts: Map<number, number>): number | null {
-  if ((counts.get(requested) ?? 0) > 0) return requested;
-
-  for (let distance = 1; distance <= 3; distance++) {
-    const before = (((requested - distance * BUCKET_HOURS) % 24) + 24) % 24;
-    const after = (requested + distance * BUCKET_HOURS) % 24;
-    if ((counts.get(before) ?? 0) > 0) return before;
-    if ((counts.get(after) ?? 0) > 0) return after;
-  }
-
-  return null;
 }
 
 function emptyStats(): SnapshotStats {
