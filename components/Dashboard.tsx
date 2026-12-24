@@ -7,7 +7,7 @@ import LongTests from './LongTests';
 import Sparkline from './Sparkline';
 import WifiFinder from './WifiFinder';
 import {
-  detectConnection,
+  detectLinkState,
   distanceKm,
   geolocationPermission,
   getApproxLocation,
@@ -16,6 +16,7 @@ import {
   measureLatency,
   radiusForMove,
   type Coords,
+  type LinkState,
 } from '@/lib/measure';
 import {
   addQueueItem,
@@ -63,9 +64,17 @@ type SpotItem = Extract<QueueItem, { type: 'spot' }>;
 
 /** Connection label from the browser, when it tells us (mostly Android Chrome). */
 function connectionTag(): string {
-  const info = detectConnection();
-  if (!info.known) return 'unknown';
-  return info.type === 'wifi' ? 'wifi' : info.type === 'mobile' ? 'mobile' : 'other';
+  const link = detectLinkState();
+  if (link.offline) return 'none';
+  if (link.type === 'wifi') return 'wifi';
+  if (link.type === 'mobile') return 'mobile';
+  if (link.type === 'other') return 'other';
+  return 'unknown';
+}
+
+/** Old queued points from Wi-Fi off or no network are never uploaded. */
+function isNoWifiQueuedResult(item: QueueItem): boolean {
+  return item.type === 'result' && (item.payload.kind === 'nosignal' || item.payload.kind === 'mobile');
 }
 
 function pendingResultToPoint(payload: QueuedResult): SnapshotPoint | null {
@@ -144,6 +153,14 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   /* Offline queue and notes for the manual dead-zone marks. */
   const [online, setOnline] = useState(true);
+  const [link, setLink] = useState<LinkState>({
+    online: true,
+    type: 'unknown',
+    offline: false,
+    mobile: false,
+  });
+  const [linkNote, setLinkNote] = useState('');
+  const [skipReason, setSkipReason] = useState<string | null>(null);
   const [pending, setPending] = useState<QueueItem[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [actionNote, setActionNote] = useState('');
@@ -377,11 +394,19 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     setSyncing(true);
     let progressed = false;
     try {
-      const items = await listQueue();
+      let items = await listQueue();
       if (items.length === 0) {
         pendingRef.current = [];
         setPending([]);
         return;
+      }
+
+      // Drop old no-network and mobile-data points instead of uploading them.
+      const stale = items.filter(isNoWifiQueuedResult);
+      if (stale.length > 0) {
+        await deleteQueueItems(stale.map((item) => item.id));
+        items = items.filter((item) => !isNoWifiQueuedResult(item));
+        progressed = true;
       }
 
       const results = items.filter((item): item is ResultItem => item.type === 'result');
@@ -424,7 +449,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   useEffect(() => {
     let disposed = false;
-    void listQueue().then((items) => {
+    void listQueue().then(async (items) => {
+      const stale = items.filter(isNoWifiQueuedResult);
+      if (stale.length > 0) {
+        await deleteQueueItems(stale.map((item) => item.id));
+        items = items.filter((item) => !isNoWifiQueuedResult(item));
+      }
       if (disposed) return;
       pendingRef.current = items;
       setPending(items);
@@ -442,12 +472,17 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     const update = () => {
       const now = typeof navigator === 'undefined' ? true : navigator.onLine;
       setOnline(now);
+      setLink(detectLinkState());
       if (now) void syncQueue();
     };
     update();
     window.addEventListener('online', update);
     window.addEventListener('offline', update);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setLink(detectLinkState());
+    }, 15_000);
     return () => {
+      window.clearInterval(id);
       window.removeEventListener('online', update);
       window.removeEventListener('offline', update);
     };
@@ -533,6 +568,26 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const runTest = useCallback(async () => {
     if (runningRef.current || longBusyRef.current) return;
 
+    setLinkNote('');
+    setSkipReason(null);
+
+    // Wi-Fi off, airplane mode or no network: stop before wasting a test.
+    if (detectLinkState().offline) {
+      setLinkNote(
+        'No network detected. Wi-Fi is off, airplane mode is on, or there is no connection. No point was saved.',
+      );
+      setPhase('done');
+      setProgress(0);
+      setLive({});
+      setError(null);
+      if (autoRef.current) {
+        const next = Date.now() + intervalRef.current * 1000;
+        nextRunRef.current = next;
+        setNextRunAt(next);
+      }
+      return;
+    }
+
     runningRef.current = true;
     setRunning(true);
     setPhase('latency');
@@ -565,7 +620,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       setLive({ latencyMs, jitterMs });
 
       const tag = connectionTag();
-      // On mobile data: skip the big download and save a light check instead.
+      // On mobile data: Wi-Fi is off or not connected. Do a light check only.
       const mobileOnly = probeReplied && tag === 'mobile';
       setPhase(mobileOnly ? 'sharing' : 'download');
 
@@ -584,23 +639,27 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           );
           downloadReplied = true;
         } catch {
-          // Nothing arrived in time. Still add a very low result for this place.
+          // Nothing arrived in time.
           downloadMbps = 0.01;
           setLive((current) => ({ ...current, downloadMbps }));
         }
       }
 
-      const noSignal = !probeReplied && !downloadReplied;
-      const kind: MeasurementKind = noSignal ? 'nosignal' : mobileOnly ? 'mobile' : 'test';
-      if (noSignal) {
-        downloadMbps = NO_SIGNAL.downloadMbps;
-        latencyMs = NO_SIGNAL.latencyMs;
-        jitterMs = NO_SIGNAL.jitterMs;
+      // No probe reply and no download reply: Wi-Fi is off, airplane mode is on, or no network.
+      if (!probeReplied && !downloadReplied) {
+        setSkipReason(
+          'No network detected. Wi-Fi is off, airplane mode is on, or there is no connection. No point was saved.',
+        );
+        setPhase('done');
+        setProgress(0);
+        return;
       }
+
+      const kind: MeasurementKind = mobileOnly ? 'mobile' : 'test';
       const quality = kind === 'test' ? computeQuality({ downloadMbps, latencyMs, jitterMs }) : 0;
 
       const browserOnline = typeof navigator === 'undefined' || navigator.onLine;
-      const connection = noSignal ? (browserOnline ? tag : 'none') : tag;
+      const connection = tag;
 
       const result: TestResult = {
         id: `local-${startedAt}`,
@@ -617,6 +676,14 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       setReading(result);
       setHistory((previous) => [...previous, result].slice(-MAX_HISTORY));
       setPhase('sharing');
+
+      // Wi-Fi is off or the device is on mobile data: keep it here, not on the map.
+      if (mobileOnly) {
+        setSkipReason('Wi-Fi is off or this device is on mobile data. No map point was saved.');
+        setPhase('done');
+        setProgress(0);
+        return;
+      }
 
       let coords: Coords | null = null;
       let radiusKm: number | null = null;
@@ -812,6 +879,17 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   }, [resolveLocation, runTest]);
 
   const markNoWifi = useCallback(async () => {
+    const linkNow = detectLinkState();
+    if (linkNow.offline) {
+      setActionNote(
+        'No network detected. Wi-Fi is off, airplane mode is on, or there is no connection. No point was saved.',
+      );
+      return;
+    }
+    if (linkNow.mobile) {
+      setActionNote('Wi-Fi is off or this device is on mobile data. No "No Wi-Fi" point was saved.');
+      return;
+    }
     setActionNote('Getting your location…');
     const coords = await resolveLocation(true, false);
     if (!coords) {
@@ -919,6 +997,13 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   /** Plots a long-test average. Without location the result stays on the page only. */
   const plotLongMetrics = useCallback(
     async (metrics: Metrics, label: string): Promise<{ mapped: boolean; message: string }> => {
+      const linkNow = detectLinkState();
+      if (linkNow.offline || linkNow.mobile) {
+        return {
+          mapped: false,
+          message: `${label} is kept on this page only. Wi-Fi is off, airplane mode is on, or this device is on mobile data.`,
+        };
+      }
       if (!shareRef.current) {
         return {
           mapped: false,
@@ -986,6 +1071,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (phase === 'sharing') return 'Adding this device to the shared map…';
     if (phase === 'error') return error ?? 'The test could not finish.';
     if (phase === 'done') {
+      if (skipReason) return skipReason;
       if (notPlotted) return 'Test complete. Shown here only — turn on location to plot tests.';
       const where = shareError ? 'Saved on this device.' : 'Shared with everyone.';
       if (last?.k === 'mobile') return `Light check done (mobile data, no download). ${where}`;
@@ -995,7 +1081,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (last?.k === 'mobile') return 'Last check: on mobile data, no download ran.';
     if (last) return `Last test ${timeAgo(last.ts)}.`;
     return 'Waiting for the first measurement.';
-  }, [phase, progress, error, last, clock, shareError, notPlotted]);
+  }, [phase, progress, error, last, clock, shareError, notPlotted, skipReason]);
 
   const progressPct =
     phase === 'latency'
@@ -1288,14 +1374,18 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             <div className="trip-box">
               <div className="trip-row">
                 <span className="setting-label">Dead zones</span>
-                <span className={`chip ${online ? 'ok' : 'amber'}`}>
+                <span className={`chip ${online && !link.offline ? 'ok' : 'amber'}`}>
                   {syncing
                     ? 'uploading…'
-                    : !online
-                      ? 'offline'
-                      : pending.length > 0
-                        ? `${pending.length} waiting`
-                        : 'online'}
+                    : link.offline
+                      ? 'no network'
+                      : link.mobile
+                        ? 'mobile data'
+                        : !online
+                          ? 'offline'
+                          : pending.length > 0
+                            ? `${pending.length} waiting`
+                            : 'online'}
                 </span>
               </div>
               <p className="setting-hint">
@@ -1318,6 +1408,18 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                 </button>
               </div>
 
+              {link.offline && (
+                <p className="notice trip-notice">
+                  No network detected. Wi-Fi is off, airplane mode is on, or there is no connection.
+                  Tests pause and no points are saved.
+                </p>
+              )}
+              {!link.offline && link.mobile && (
+                <p className="notice trip-notice">
+                  Mobile data detected. Wi-Fi is off or not connected. No map points are saved.
+                </p>
+              )}
+              {linkNote && <p className="notice trip-notice">{linkNote}</p>}
               {actionNote && <p className="notice trip-notice">{actionNote}</p>}
               {waitingResults > 0 && (
                 <p className="setting-hint trip-status">

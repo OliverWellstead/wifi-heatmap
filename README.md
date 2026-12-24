@@ -19,8 +19,14 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Shared map**: every located test is stored server-side and read by all clients, refreshed every
   15 seconds. Heat is wider (2–10 km radius by distance moved) and clipped to land so it does not
   paint the sea.
+- **Wi-Fi off, airplane mode and no network**: the app checks the browser connection state
+  before each test. With no network, or when no probe and no download reply, it pauses and saves
+  no point. On browsers that report the connection type (mostly Android Chrome), mobile data is
+  detected too and a light check runs on the page only. Browsers that do not report the type
+  (such as iPhone Safari) cannot tell Wi-Fi from mobile data. Old queued no-network and
+  mobile-data points are dropped instead of uploaded.
 - **Weak links still count**: slow probes are skipped, a timed-out download keeps the bytes that
-  arrived, and a test with no usable reply is still stored at a very low score. Location lookup
+  arrived, and a test with a usable reply is stored with its low score. Location lookup
   runs alongside the test and falls back to a cached or last shared position.
 - **Normal tests below the map**: three longer runs (8 s download speed, 20-probe latency over
   about 10 s, and a 20 s stability test that checks speed and latency every second) show detail on
@@ -43,6 +49,7 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
   device IDs or IPs. Location sharing is on by default (the browser asks for permission), but it
   is optional, coarse (network-based, no GPS) and rounded to **2 decimals (~1 km)** on the server.
   Tests without a location are not stored or plotted.
+  Tests on mobile data, with no network, or with Wi-Fi off are not stored or plotted.
   Only managing free Wi-Fi spots needs Google sign-in. The session lives in a signed, HttpOnly
   cookie, and a spot stores the Google account id and display name of the person who added it.
 - **Server-side scoring**: the browser posts raw metrics; the server recomputes the 0–100 score

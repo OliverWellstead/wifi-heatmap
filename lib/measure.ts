@@ -159,7 +159,7 @@ export async function measureDownload(
 }
 
 /** Connection type as far as the browser will tell us (Android Chrome only, mostly). */
-export type ConnectionInfo = { type: 'wifi' | 'mobile' | 'other' | 'unknown'; known: boolean };
+export type ConnectionInfo = { type: 'wifi' | 'mobile' | 'none' | 'other' | 'unknown'; known: boolean };
 
 export function detectConnection(): ConnectionInfo {
   if (typeof navigator === 'undefined') return { type: 'unknown', known: false };
@@ -169,8 +169,32 @@ export function detectConnection(): ConnectionInfo {
     return { type: 'wifi', known: true };
   }
   if (type === 'cellular') return { type: 'mobile', known: true };
-  if (type === 'none') return { type: 'other', known: true };
+  if (type === 'none') return { type: 'none', known: true };
   return { type: 'unknown', known: false };
+}
+
+export type LinkState = {
+  /** The browser believes a network is present. */
+  online: boolean;
+  /** Connection type when the browser reports one. */
+  type: 'wifi' | 'mobile' | 'none' | 'other' | 'unknown';
+  /** No usable network: Wi-Fi is off, airplane mode is on, or not connected. */
+  offline: boolean;
+  /** Mobile data only: Wi-Fi is off or not connected. */
+  mobile: boolean;
+};
+
+/** Detects Wi-Fi off, airplane mode and no network, as far as the browser allows. */
+export function detectLinkState(): LinkState {
+  if (typeof navigator === 'undefined') {
+    return { online: true, type: 'unknown', offline: false, mobile: false };
+  }
+  const online = navigator.onLine !== false;
+  const info = detectConnection();
+  const type = info.known ? info.type : 'unknown';
+  const offline = !online || type === 'none';
+  const mobile = !offline && type === 'mobile';
+  return { online, type, offline, mobile };
 }
 
 /**
