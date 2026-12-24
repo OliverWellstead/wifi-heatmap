@@ -35,44 +35,27 @@ import type {
 } from '@/lib/types';
 
 const TEST_BYTES = 3_000_000;
-/** How often trip mode sends a tiny connection check. */
-const PROBE_INTERVAL_MS = 30_000;
-/** Minimum gap between full speed tests while on Wi-Fi in trip mode. */
-const WIFI_FULL_GAP_MS = 60_000;
-/** Minimum gap between full speed tests while on mobile data in trip mode. */
-const MOBILE_FULL_GAP_MS = 15 * 60_000;
 const BATCH_SIZE = 25;
 const MAX_HISTORY = 120;
 const NO_SIGNAL = { downloadMbps: 0.001, latencyMs: 120_000, jitterMs: 120_000 };
 
 const INTERVALS = [
+  { value: 15, label: '15 s' },
+  { value: 30, label: '30 s' },
   { value: 60, label: '1 min' },
+  { value: 120, label: '2 min' },
   { value: 300, label: '5 min' },
+  { value: 600, label: '10 min' },
   { value: 900, label: '15 min' },
+  { value: 1800, label: '30 min' },
   { value: 3600, label: '1 hour' },
 ];
 
 type Phase = 'idle' | 'latency' | 'download' | 'sharing' | 'done' | 'error';
 type LiveMetrics = Partial<Pick<TestResult, 'downloadMbps' | 'latencyMs' | 'jitterMs'>>;
-type Trip = { start: number; end: number | null };
-type Scope = 'all' | 'trip';
 type WakeLockLike = { release: () => Promise<void> };
 type ResultItem = Extract<QueueItem, { type: 'result' }>;
 type SpotItem = Extract<QueueItem, { type: 'spot' }>;
-
-function rangeFor(trip: Trip | null, scope: Scope): { from?: number; to?: number } {
-  if (scope !== 'trip' || !trip) return {};
-  return trip.end == null ? { from: trip.start } : { from: trip.start, to: trip.end };
-}
-
-function queryFor(trip: Trip | null, scope: Scope): string {
-  const range = rangeFor(trip, scope);
-  const params = new URLSearchParams();
-  if (range.from != null) params.set('from', String(range.from));
-  if (range.to != null) params.set('to', String(range.to));
-  const text = params.toString();
-  return text ? `?${text}` : '';
-}
 
 /** Connection label from the browser, when it tells us (mostly Android Chrome). */
 function connectionTag(): string {
@@ -153,16 +136,11 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     null,
   );
 
-  /* Offline queue, trip mode and trip view. */
+  /* Offline queue and notes for the manual dead-zone marks. */
   const [online, setOnline] = useState(true);
   const [pending, setPending] = useState<QueueItem[]>([]);
   const [syncing, setSyncing] = useState(false);
-  const [tripMode, setTripMode] = useState(false);
-  const [onWifi, setOnWifi] = useState(false);
-  const [trip, setTrip] = useState<Trip | null>(null);
-  const [scope, setScope] = useState<Scope>('all');
-  const [tripNote, setTripNote] = useState('');
-  const [probeNote, setProbeNote] = useState('');
+  const [actionNote, setActionNote] = useState('');
   const [spotFormKey, setSpotFormKey] = useState(0);
 
   const requestIdRef = useRef(0);
@@ -177,11 +155,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const focusIdRef = useRef(0);
   const pendingRef = useRef<QueueItem[]>([]);
   const syncingRef = useRef(false);
-  const tripRef = useRef<Trip | null>(null);
-  const tripModeRef = useRef(false);
-  const onWifiRef = useRef(false);
-  const runTestRef = useRef<() => Promise<void>>(async () => {});
-  const lastFullRef = useRef(0);
 
   /* ---------------------------------------------------------------- */
   /* Shared data                                                       */
@@ -193,7 +166,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       if (spinner) setLoading(true);
 
       try {
-        const response = await fetch(`/api/results${queryFor(trip, scope)}`, {
+        const response = await fetch('/api/results', {
           cache: 'no-store',
         });
         if (!response.ok) return;
@@ -206,7 +179,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         if (spinner && requestId === requestIdRef.current) setLoading(false);
       }
     },
-    [trip, scope],
+    [],
   );
 
   useEffect(() => {
@@ -216,7 +189,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   useEffect(() => {
     if (!hydrated) return;
     void loadRef.current();
-  }, [hydrated, trip?.start, trip?.end, scope]);
+  }, [hydrated]);
 
   useEffect(() => {
     const refresh = () => {
@@ -286,9 +259,27 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     if (!window.isSecureContext) return;
-    navigator.serviceWorker.register('/sw.js').catch(() => {
-      /* offline support is optional; the page still works online */
-    });
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then(() => navigator.serviceWorker.ready)
+      .then((registration) => {
+        // Cache this page's own code and styles now, so one online visit is enough offline.
+        const urls = performance
+          .getEntriesByType('resource')
+          .map((entry) => entry.name)
+          .filter((name) => {
+            try {
+              const url = new URL(name);
+              return url.origin === window.location.origin && !url.pathname.startsWith('/api/');
+            } catch {
+              return false;
+            }
+          });
+        if (urls.length > 0) registration.active?.postMessage({ type: 'warm', urls });
+      })
+      .catch(() => {
+        /* offline support is optional; the page still works online */
+      });
   }, []);
 
   /* ---------------------------------------------------------------- */
@@ -299,36 +290,21 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     autoRef.current = auto;
     intervalRef.current = intervalSec;
     shareRef.current = share;
-    tripModeRef.current = tripMode;
-    onWifiRef.current = onWifi;
-    tripRef.current = trip;
-  }, [auto, intervalSec, share, tripMode, onWifi, trip]);
+  }, [auto, intervalSec, share]);
 
   useEffect(() => {
     try {
       const stored = localStorage.getItem('signal.prefs.v1');
-      const storedTrip = localStorage.getItem('signal.trip.v1');
-      let hasTrip = false;
-      if (storedTrip) {
-        const parsedTrip = JSON.parse(storedTrip) as { start?: unknown; end?: unknown };
-        if (typeof parsedTrip.start === 'number' && Number.isFinite(parsedTrip.start)) {
-          const next: Trip = {
-            start: parsedTrip.start,
-            end: typeof parsedTrip.end === 'number' ? parsedTrip.end : null,
-          };
-          hasTrip = true;
-          tripRef.current = next;
-          setTrip(next);
-        }
+      try {
+        localStorage.removeItem('signal.trip.v1');
+      } catch {
+        /* ignore storage errors */
       }
       if (stored) {
         const parsed = JSON.parse(stored) as {
           auto?: unknown;
           interval?: unknown;
           share?: unknown;
-          tripMode?: unknown;
-          onWifi?: unknown;
-          scope?: unknown;
         };
         if (typeof parsed.auto === 'boolean') setAuto(parsed.auto);
         if (
@@ -338,15 +314,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           setIntervalSec(parsed.interval);
         }
         if (typeof parsed.share === 'boolean') setShare(parsed.share);
-        if (typeof parsed.tripMode === 'boolean') {
-          setTripMode(parsed.tripMode);
-          tripModeRef.current = parsed.tripMode;
-        }
-        if (typeof parsed.onWifi === 'boolean') {
-          setOnWifi(parsed.onWifi);
-          onWifiRef.current = parsed.onWifi;
-        }
-        if (parsed.scope === 'trip' && hasTrip) setScope('trip');
       }
 
       const storedHistory = localStorage.getItem('signal.history.v1');
@@ -365,22 +332,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     try {
       localStorage.setItem(
         'signal.prefs.v1',
-        JSON.stringify({ auto, interval: intervalSec, share, tripMode, onWifi, scope }),
+        JSON.stringify({ auto, interval: intervalSec, share }),
       );
     } catch {
       /* ignore quota errors */
     }
-  }, [hydrated, auto, intervalSec, share, tripMode, onWifi, scope]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      if (trip) localStorage.setItem('signal.trip.v1', JSON.stringify(trip));
-      else localStorage.removeItem('signal.trip.v1');
-    } catch {
-      /* ignore quota errors */
-    }
-  }, [hydrated, trip]);
+  }, [hydrated, auto, intervalSec, share]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -506,6 +463,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           ]
         : [
             { maximumAge: 0, timeout: 10_000 },
+            // GPS also works with no internet, so it is the fallback.
+            { maximumAge: 0, timeout: 12_000, highAccuracy: true },
             { maximumAge: 1_800_000, timeout: 6_000 },
           ];
       for (const attempt of attempts) {
@@ -571,12 +530,10 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     setShareError(null);
 
     const startedAt = Date.now();
-    lastFullRef.current = startedAt;
-    const useGps = tripModeRef.current && tripRef.current != null;
 
     // Ask for a location while the test runs, so a slow lookup overlaps it.
     const locationPromise: Promise<Coords | null> = shareRef.current
-      ? resolveLocation(useGps, !useGps)
+      ? resolveLocation(false, true)
       : Promise.resolve(null);
 
     try {
@@ -593,27 +550,35 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         // No probe came back. Keep the test and score it as a weak link.
       }
       setLive({ latencyMs, jitterMs });
-      setPhase('download');
+
+      const tag = connectionTag();
+      // On mobile data: skip the big download and save a light check instead.
+      const mobileOnly = probeReplied && tag === 'mobile';
+      setPhase(mobileOnly ? 'sharing' : 'download');
 
       let downloadMbps = 0.01;
-      try {
-        downloadMbps = await measureDownload(
-          (sample) => {
-            setProgress(sample.fraction);
-            setLive((current) => ({ ...current, downloadMbps: sample.mbps }));
-          },
-          latencyMs,
-          { bytes: TEST_BYTES },
-        );
-        downloadReplied = true;
-      } catch {
-        // Nothing arrived in time. Still add a very low result for this place.
-        downloadMbps = 0.01;
-        setLive((current) => ({ ...current, downloadMbps }));
+      if (mobileOnly) {
+        downloadMbps = 0.001;
+      } else {
+        try {
+          downloadMbps = await measureDownload(
+            (sample) => {
+              setProgress(sample.fraction);
+              setLive((current) => ({ ...current, downloadMbps: sample.mbps }));
+            },
+            latencyMs,
+            { bytes: TEST_BYTES },
+          );
+          downloadReplied = true;
+        } catch {
+          // Nothing arrived in time. Still add a very low result for this place.
+          downloadMbps = 0.01;
+          setLive((current) => ({ ...current, downloadMbps }));
+        }
       }
 
       const noSignal = !probeReplied && !downloadReplied;
-      const kind: MeasurementKind = noSignal ? 'nosignal' : 'test';
+      const kind: MeasurementKind = noSignal ? 'nosignal' : mobileOnly ? 'mobile' : 'test';
       if (noSignal) {
         downloadMbps = NO_SIGNAL.downloadMbps;
         latencyMs = NO_SIGNAL.latencyMs;
@@ -621,13 +586,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       }
       const quality = kind === 'test' ? computeQuality({ downloadMbps, latencyMs, jitterMs }) : 0;
 
-      const tag = connectionTag();
-      const onWifiNow = onWifiRef.current || tag === 'wifi';
       const browserOnline = typeof navigator === 'undefined' || navigator.onLine;
-      let connection: string;
-      if (noSignal) connection = browserOnline ? tag : 'none';
-      else if (tripModeRef.current) connection = onWifiNow ? 'wifi' : 'mobile';
-      else connection = tag;
+      const connection = noSignal ? (browserOnline ? tag : 'none') : tag;
 
       const result: TestResult = {
         id: `local-${startedAt}`,
@@ -750,10 +710,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   }, [resolveLocation, radiusFor, rememberPosition, refreshPending, syncQueue]);
 
   useEffect(() => {
-    runTestRef.current = runTest;
-  }, [runTest]);
-
-  useEffect(() => {
     if (!hydrated || startedRef.current) return;
     startedRef.current = true;
     if (autoRef.current) void runTest();
@@ -771,101 +727,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   }, [hydrated, runTest]);
 
   /* ---------------------------------------------------------------- */
-  /* Trip mode: tiny connection checks, GPS and wake lock              */
+  /* Wake lock                                                         */
   /* ---------------------------------------------------------------- */
 
-  const probeOnce = useCallback(async () => {
-    if (!tripModeRef.current) return;
-    const activeTrip = tripRef.current;
-    if (!activeTrip || activeTrip.end != null) return;
-    if (runningRef.current) return;
-
-    const startedAt = Date.now();
-    let replied = false;
-    let latency = 0;
-    try {
-      const ping = await measureLatency(1, { probeTimeoutMs: 4000, totalTimeoutMs: 6000 });
-      replied = true;
-      latency = ping.latency;
-    } catch {
-      /* no reply: treated as no connection */
-    }
-
-    const coords = await resolveLocation(true, false);
-    const radiusKm = coords ? radiusFor(coords) : null;
-    if (coords) {
-      setMe(coords);
-      rememberPosition(coords);
-    }
-
-    const tag = connectionTag();
-    const onWifiNow = onWifiRef.current || tag === 'wifi';
-    const sinceFull = Date.now() - lastFullRef.current;
-
-    // On Wi-Fi: a full speed test, at most once a minute.
-    if (replied && onWifiNow) {
-      if (sinceFull >= WIFI_FULL_GAP_MS) void runTestRef.current();
-      return;
-    }
-    // On mobile data: a full test now and then, so the export keeps the data speed.
-    if (replied && sinceFull >= MOBILE_FULL_GAP_MS) {
-      void runTestRef.current();
-      return;
-    }
-
-    const payload: QueuedResult = replied
-      ? {
-          downloadMbps: 0.001,
-          latencyMs: roundTo(latency, 2),
-          jitterMs: 0,
-          lat: coords?.lat ?? null,
-          lng: coords?.lng ?? null,
-          radiusKm,
-          connection: 'mobile',
-          kind: 'mobile',
-          note: null,
-          at: startedAt,
-        }
-      : {
-          ...NO_SIGNAL,
-          lat: coords?.lat ?? null,
-          lng: coords?.lng ?? null,
-          radiusKm,
-          connection: 'none',
-          kind: 'nosignal',
-          note: null,
-          at: startedAt,
-        };
-
-    await addQueueItem('result', payload);
-    await refreshPending();
-    const time = new Date(startedAt).toLocaleTimeString();
-    setProbeNote(
-      replied ? `${time}: mobile data, no Wi-Fi.` : `${time}: no connection.`,
-    );
-    if (typeof navigator !== 'undefined' && navigator.onLine) void syncQueue();
-  }, [resolveLocation, radiusFor, rememberPosition, refreshPending, syncQueue]);
-
-  const tripActive = trip != null && trip.end == null;
-
+  // Keep the screen on while auto-test is on (the browser pauses hidden tabs).
   useEffect(() => {
-    if (!hydrated || !tripMode || !tripActive) return;
-    let cancelled = false;
-    const run = () => {
-      if (!cancelled) void probeOnce();
-    };
-    const first = window.setTimeout(run, 1500);
-    const id = window.setInterval(run, PROBE_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(first);
-      window.clearInterval(id);
-    };
-  }, [hydrated, tripMode, tripActive, probeOnce]);
-
-  // Keep the screen on while a trip is recording (the browser pauses hidden tabs).
-  useEffect(() => {
-    if (!tripMode || !tripActive) return;
+    if (!hydrated || !auto) return;
     let disposed = false;
     let lock: WakeLockLike | null = null;
     const request = async () => {
@@ -894,7 +761,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       document.removeEventListener('visibilitychange', onVisible);
       if (lock) void lock.release().catch(() => {});
     };
-  }, [tripMode, tripActive]);
+  }, [hydrated, auto]);
 
   /* ---------------------------------------------------------------- */
   /* Actions                                                           */
@@ -949,30 +816,11 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     }
   }, [resolveLocation, runTest]);
 
-  const startTrip = useCallback(() => {
-    const next: Trip = { start: Date.now(), end: null };
-    tripRef.current = next;
-    setTrip(next);
-    setScope('trip');
-    setProbeNote('');
-    setTripNote(
-      'Trip started. Keep this page open and the screen on. Points are saved on this device when there is no signal.',
-    );
-  }, []);
-
-  const stopTrip = useCallback(() => {
-    if (!trip || trip.end != null) return;
-    const next: Trip = { ...trip, end: Date.now() };
-    tripRef.current = next;
-    setTrip(next);
-    setTripNote('Trip ended. The map shows this trip until you switch back to All time.');
-  }, [trip]);
-
   const markNoWifi = useCallback(async () => {
-    setTripNote('Getting your location…');
+    setActionNote('Getting your location…');
     const coords = await resolveLocation(true, false);
     if (!coords) {
-      setTripNote('No location fix yet. Turn location on, or move where the sky is open, then try again.');
+      setActionNote('No location fix yet. Turn location on, or move where the sky is open, then try again.');
       return;
     }
     const at = Date.now();
@@ -992,7 +840,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     await addQueueItem('result', payload);
     const items = await refreshPending();
     const time = new Date(at).toLocaleTimeString();
-    setTripNote(
+    setActionNote(
       typeof navigator !== 'undefined' && navigator.onLine
         ? `Marked "No Wi-Fi here" at ${time}. Uploading…`
         : `Marked "No Wi-Fi here" at ${time}. Saved on this device — ${items.length} waiting to upload.`,
@@ -1002,14 +850,14 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   const logWifi = useCallback(() => {
     if (!authConfigured) {
-      setTripNote('Adding Wi-Fi spots needs Google sign-in setup first.');
+      setActionNote('Adding Wi-Fi spots needs Google sign-in setup first.');
       return;
     }
     if (!user) {
-      setTripNote('Sign in with Google first, then tap Log this Wi-Fi.');
+      setActionNote('Sign in with Google first, then tap Log this Wi-Fi.');
       return;
     }
-    setTripNote('Opening the Wi-Fi form and finding your location…');
+    setActionNote('Opening the Wi-Fi form and finding your location…');
     setSpotFormKey((value) => value + 1);
   }, [authConfigured, user]);
 
@@ -1044,32 +892,11 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const pendingSpots = pending
     .filter((item): item is SpotItem => item.type === 'spot')
     .map((item) => pendingSpotToSpot(item, user?.name ?? null));
-  const scopeRange = rangeFor(trip, scope);
   const pendingPoints = pendingResults
-    .map((item) => item.payload)
-    .filter((payload) => {
-      if (scope !== 'trip' || !trip) return true;
-      if (scopeRange.from != null && payload.at < scopeRange.from) return false;
-      if (scopeRange.to != null && payload.at > scopeRange.to) return false;
-      return true;
-    })
-    .map(pendingResultToPoint)
+    .map((item) => pendingResultToPoint(item.payload))
     .filter((point): point is SnapshotPoint => point != null);
   const mapPoints = [...snapshot.points, ...pendingPoints];
   const allSpots = [...pendingSpots, ...wifiSpots];
-
-  const tripPointCount = pendingResults.filter(
-    (item) =>
-      trip != null &&
-      item.payload.at >= trip.start &&
-      (trip.end == null || item.payload.at <= trip.end),
-  ).length;
-
-  const exportQuery = queryFor(trip, scope);
-  const exportHref = (format: 'csv' | 'geojson' | 'gpx') =>
-    `/api/results/export?format=${format}${exportQuery ? `&${exportQuery.slice(1)}` : ''}`;
-
-  const wifiDetected = detectConnection().type === 'wifi';
   const waitingResults = pendingResults.length;
 
   const phaseText = useMemo(() => {
@@ -1078,7 +905,13 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (phase === 'download') return `Streaming the test file · ${Math.round(progress * 100)}%`;
     if (phase === 'sharing') return 'Adding this device to the shared map…';
     if (phase === 'error') return error ?? 'The test could not finish.';
-    if (phase === 'done') return shareError ? 'Test complete. Saved on this device.' : 'Test complete. Shared with everyone.';
+    if (phase === 'done') {
+      const where = shareError ? 'Saved on this device.' : 'Shared with everyone.';
+      if (last?.k === 'mobile') return `Light check done (mobile data, no download). ${where}`;
+      if (last?.k === 'nosignal') return `No connection here. ${where}`;
+      return `Test complete. ${where}`;
+    }
+    if (last?.k === 'mobile') return 'Last check: on mobile data, no download ran.';
     if (last) return `Last test ${timeAgo(last.ts)}.`;
     return 'Waiting for the first measurement.';
   }, [phase, progress, error, last, clock, shareError]);
@@ -1138,7 +971,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             <span className="live-pill">
               <span className="pulse-dot" />
               {formatCount(snapshot.stats.tests)} mapped ·{' '}
-              {scope === 'trip' && trip ? 'this trip' : 'all time'}
+              all time
             </span>
             {user ? (
               <span className="auth-box">
@@ -1170,7 +1003,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             <div className="hero-notes">
               <span>~3 MB per test</span>
               <span>every {intervalLabel}</span>
-              <span>trip mode logs dead zones offline</span>
+              <span>logs dead zones offline</span>
               <span>pauses in background tabs</span>
             </div>
           </div>
@@ -1182,36 +1015,16 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               <div className="panel-title">
                 <h2>Shared heatmap</h2>
                 <p className="panel-sub">
-                  {scope === 'trip' && trip ? 'This trip' : 'All time'} ·{' '}
-                  {formatCount(snapshot.stats.tests)} mapped
+                  All time · {formatCount(snapshot.stats.tests)} mapped
                   {pendingResultCount(pending) > 0 ? ` · ${pendingResultCount(pending)} waiting` : ''}
                 </p>
               </div>
               <div className="map-tools">
-                <div className="seg" role="group" aria-label="Map time range">
-                  <button
-                    type="button"
-                    className={scope === 'all' ? 'on' : ''}
-                    aria-pressed={scope === 'all'}
-                    onClick={() => setScope('all')}
-                  >
-                    All time
-                  </button>
-                  <button
-                    type="button"
-                    className={scope === 'trip' ? 'on' : ''}
-                    aria-pressed={scope === 'trip'}
-                    disabled={!trip}
-                    onClick={() => setScope('trip')}
-                  >
-                    This trip
-                  </button>
-                </div>
                 <span className="export-links">
                   Export:
-                  <a href={exportHref('csv')}>CSV</a>
-                  <a href={exportHref('geojson')}>GeoJSON</a>
-                  <a href={exportHref('gpx')}>GPX</a>
+                  <a href="/api/results/export?format=csv">CSV</a>
+                  <a href="/api/results/export?format=geojson">GeoJSON</a>
+                  <a href="/api/results/export?format=gpx">GPX</a>
                 </span>
               </div>
             </header>
@@ -1267,7 +1080,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               onRefresh={() => void loadWifi()}
               user={user}
               authConfigured={authConfigured}
-              preferGps={tripMode || tripActive}
+              preferGps={false}
               openFormKey={spotFormKey}
             />
 
@@ -1296,9 +1109,11 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                 <p className="verdict">
                   {qualityValue == null
                     ? 'Your first test sets the baseline.'
-                    : last?.k === 'nosignal'
-                      ? 'No connection here.'
-                      : verdictOf(qualityValue)}
+                                          : last?.k === 'nosignal'
+                        ? 'No connection here.'
+                        : last?.k === 'mobile'
+                          ? 'Mobile data here. No Wi-Fi check ran.'
+                          : verdictOf(qualityValue)}
                 </p>
                 <p className="phase-text" aria-live="polite">
                   {phaseText}
@@ -1391,7 +1206,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
             <div className="trip-box">
               <div className="trip-row">
-                <span className="setting-label">Road trip</span>
+                <span className="setting-label">Dead zones</span>
                 <span className={`chip ${online ? 'ok' : 'amber'}`}>
                   {syncing
                     ? 'uploading…'
@@ -1402,60 +1217,13 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                         : 'online'}
                 </span>
               </div>
-
-              <div className="setting">
-                <div>
-                  <span className="setting-label">Trip mode</span>
-                  <p className="setting-hint">
-                    Small check every 30 s with GPS. Full speed test only on Wi-Fi. Keeps the screen
-                    awake while recording.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={tripMode}
-                  aria-label="Trip mode"
-                  className={`switch ${tripMode ? 'on' : ''}`}
-                  onClick={() => setTripMode((value) => !value)}
-                >
-                  <span />
-                </button>
-              </div>
-
-              {tripMode && (
-                <div className="setting">
-                  <div>
-                    <span className="setting-label">I am on Wi-Fi now</span>
-                    <p className="setting-hint">
-                      {wifiDetected
-                        ? 'Wi-Fi detected. Full speed tests run on Wi-Fi.'
-                        : 'Turn on while connected to a hotspot. This device cannot always tell by itself.'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={onWifi}
-                    aria-label="I am on Wi-Fi now"
-                    className={`switch ${onWifi ? 'on' : ''}`}
-                    onClick={() => setOnWifi((value) => !value)}
-                  >
-                    <span />
-                  </button>
-                </div>
-              )}
+              <p className="setting-hint">
+                Points save on this device when there is no signal, then upload when the
+                connection comes back. On mobile data, the app saves a light check and skips the
+                big download.
+              </p>
 
               <div className="trip-actions">
-                {tripActive ? (
-                  <button type="button" className="map-btn accent" onClick={stopTrip}>
-                    End trip
-                  </button>
-                ) : (
-                  <button type="button" className="map-btn accent" onClick={startTrip}>
-                    {trip ? 'Start new trip' : 'Start trip'}
-                  </button>
-                )}
                 <button
                   type="button"
                   className="map-btn"
@@ -1469,20 +1237,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                 </button>
               </div>
 
-              {trip && (
-                <p className="setting-hint trip-status">
-                  {tripActive
-                    ? `Recording since ${new Date(trip.start).toLocaleTimeString()}`
-                    : `Last trip: ${new Date(trip.start).toLocaleDateString()} ${new Date(
-                        trip.start,
-                      ).toLocaleTimeString()} – ${
-                        trip.end != null ? new Date(trip.end).toLocaleTimeString() : ''
-                      }`}
-                  {tripPointCount > 0 ? ` · ${tripPointCount} in queue` : ''}
-                </p>
-              )}
-              {tripMode && probeNote && <p className="setting-hint trip-status">{probeNote}</p>}
-              {tripNote && <p className="notice trip-notice">{tripNote}</p>}
+              {actionNote && <p className="notice trip-notice">{actionNote}</p>}
               {waitingResults > 0 && (
                 <p className="setting-hint trip-status">
                   {waitingResults} point{waitingResults === 1 ? '' : 's'} waiting to upload. They

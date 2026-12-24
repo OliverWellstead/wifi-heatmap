@@ -1,7 +1,7 @@
 /* SIGNAL service worker: keeps the page shell, its code and map tiles on the device
-   so trip mode can open and record with no connection. */
-const SHELL = 'signal-shell-v2';
-const TILES = 'signal-tiles-v2';
+   so the app can open and record with no connection. */
+const SHELL = 'signal-shell-v3';
+const TILES = 'signal-tiles-v3';
 const SHELL_URLS = ['/', '/manifest.webmanifest', '/icon.svg'];
 const TILE_HOST = 'tile.openstreetmap.org';
 const TILE_MAX = 500;
@@ -35,6 +35,27 @@ async function trimTiles(cache) {
     await cache.delete(request);
   }
 }
+
+// The page sends its own script and style URLs so they are cached on the first visit.
+self.addEventListener('message', (event) => {
+  if (!event.data || event.data.type !== 'warm' || !Array.isArray(event.data.urls)) return;
+  const urls = event.data.urls.filter(
+    (url) => typeof url === 'string' && url.startsWith(self.location.origin),
+  );
+  event.waitUntil(
+    caches.open(SHELL).then(async (cache) => {
+      for (const url of urls) {
+        try {
+          if (await cache.match(url)) continue;
+          const response = await fetch(url);
+          if (response && response.ok) await cache.put(url, response);
+        } catch {
+          /* skip this file */
+        }
+      }
+    }),
+  );
+});
 
 self.addEventListener('fetch', (event) => {
   const request = event.request;
