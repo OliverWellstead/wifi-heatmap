@@ -139,7 +139,12 @@ key gets 100 requests per UTC day. The route returns `401` for a bad key, `403` 
 subscription is not active and `429` when the daily limit is used. `X-RateLimit-*` headers show
 the limit, remaining requests and reset time.
 
-### Google sign-in (for adding Wi-Fi spots)
+### Google accounts
+
+A Google account is optional. It is needed to add or report free Wi-Fi spots and to start Pro.
+The top bar shows a **Sign in with Google** button when signed out. When signed in, it shows
+the Google name, photo and a small menu with the plan, Pro link and **Sign out**. The Pro panel
+shows the signed-in account too.
 
 1. In Google Cloud Console, create an OAuth client ID of type **Web application**.
 2. Add the authorised redirect URI `https://signal.oliverwellstead.com/api/auth/google/callback`.
@@ -154,8 +159,9 @@ the limit, remaining requests and reset time.
 
    For local `next dev`, put the same three in `.env.local` (or `.dev.vars` for wrangler preview).
 
-Without them, the sign-in button is hidden and `POST /api/wifi` returns 401. Tests and the map work
-as before.
+Without the keys, the sign-in button still shows, but Google sign-in stops with a note that
+the owner must add the keys. `POST /api/wifi` and Pro checkout return 401. Tests and the map
+work as before.
 
 ## API
 

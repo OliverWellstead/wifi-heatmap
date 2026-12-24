@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AccountMenu from './AccountMenu';
 import AdSlot from './AdSlot';
 import Gauge from './Gauge';
 import HeatMap from './HeatMap';
@@ -144,6 +145,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authConfigured, setAuthConfigured] = useState(false);
+  const [authNote, setAuthNote] = useState('');
   const [pro, setPro] = useState<ProInfo | null>(null);
   const [wifiSpots, setWifiSpots] = useState<WifiSpot[]>([]);
   const [spotCoords, setSpotCoords] = useState<Coords | null>(null);
@@ -279,6 +281,28 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   useEffect(() => {
     void loadAccount();
   }, [loadAccount]);
+
+  /* Notes after the Google sign-in redirect. */
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const state = params.get('auth');
+    if (state === 'failed') {
+      setAuthNote('Google sign-in did not finish. Please try again.');
+    } else if (state === 'unconfigured') {
+      setAuthNote(
+        'Google sign-in is not set up on this site yet. The owner must add the Google sign-in keys.',
+      );
+    }
+    if (state) {
+      params.delete('auth');
+      const rest = params.toString();
+      window.history.replaceState(
+        null,
+        '',
+        rest ? `${window.location.pathname}?${rest}` : window.location.pathname,
+      );
+    }
+  }, []);
 
   const signOut = useCallback(async () => {
     try {
@@ -1149,18 +1173,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               {formatCount(snapshot.stats.tests)} mapped ·{' '}
               all time
             </span>
-            {user ? (
-              <span className="auth-box">
-                <span className="auth-name">{user.name}</span>
-                <button type="button" className="link-btn" onClick={() => void signOut()}>
-                  Sign out
-                </button>
-              </span>
-            ) : authConfigured ? (
-              <a className="google-btn" href="/api/auth/google/start?next=/">
-                Sign in with Google
-              </a>
-            ) : null}
+            <AccountMenu user={user} pro={pro} onSignOut={() => void signOut()} />
           </div>
         </div>
       </header>
@@ -1170,11 +1183,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           <div className="hero-copy">
             <p className="eyebrow">Crowd-sourced network survey</p>
             <h1>
-              A map... for <em>wifi?</em>
+              Know where <em>Wi-Fi works.</em>
             </h1>
             <p className="lede">
-              Leave this page open. It measures download speed, latency and jitter, then paints
-              each result onto a shared heatmap. All results show together.
+              Leave this page open while you drive. It tests download speed, latency and jitter,
+              then paints each result on a shared heatmap. It also marks the pockets with no
+              signal at all.
             </p>
             <div className="hero-notes">
               <span>up to 2 MB per test</span>
@@ -1182,6 +1196,11 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               <span>logs dead zones offline</span>
               <span>keeps testing when hidden</span>
             </div>
+            {authNote && (
+              <p className="hero-notice" role="status">
+                {authNote}
+              </p>
+            )}
           </div>
         </section>
 

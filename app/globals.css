@@ -2082,3 +2082,563 @@ body::before {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ================================================================== */
+/* UI refresh: cool palette, hero banner, panels and account menu      */
+/* ================================================================== */
+
+:root {
+  --paper: #edf1f5;
+  --paper-2: #f5f8fb;
+  --card: #ffffff;
+  --ink: #0b1320;
+  --muted: #46566a;
+  --dim: #738196;
+  --accent: #0a7c5f;
+  --accent-soft: rgba(10, 124, 95, 0.08);
+  --signal: #e04a0c;
+  --line: rgba(11, 19, 32, 0.09);
+  --line-strong: rgba(11, 19, 32, 0.18);
+}
+
+html {
+  background: var(--paper);
+}
+
+body {
+  background:
+    radial-gradient(900px 520px at 92% -12%, rgba(10, 124, 95, 0.13), transparent 62%),
+    radial-gradient(720px 480px at 0% 0%, rgba(224, 74, 12, 0.06), transparent 62%),
+    var(--paper);
+}
+
+body::before {
+  opacity: 0.55;
+}
+
+::selection {
+  background: rgba(10, 124, 95, 0.18);
+}
+
+:focus-visible {
+  outline: 2px solid rgba(10, 124, 95, 0.65);
+  outline-offset: 2px;
+}
+
+/* Top bar ---------------------------------------------------------- */
+
+.topbar {
+  background: rgba(255, 255, 255, 0.84);
+}
+
+.topbar-inner {
+  height: 66px;
+}
+
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  background: linear-gradient(140deg, #0a7c5f, #0b3b6f);
+  box-shadow: 0 10px 20px -12px rgba(10, 124, 95, 0.8);
+}
+
+.brand-name {
+  letter-spacing: 0.16em;
+}
+
+.live-pill {
+  background: #fff;
+  box-shadow: 0 6px 16px -14px rgba(11, 19, 32, 0.6);
+}
+
+.pulse-dot {
+  background: var(--accent);
+  animation-name: pulse-cool;
+}
+
+@keyframes pulse-cool {
+  0% {
+    box-shadow: 0 0 0 0 rgba(10, 124, 95, 0.38);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(10, 124, 95, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(10, 124, 95, 0);
+  }
+}
+
+/* Google button and account menu ----------------------------------- */
+
+.google-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  box-shadow: 0 8px 18px -14px rgba(11, 19, 32, 0.55);
+  transition: border-color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.google-btn:hover {
+  border-color: rgba(10, 124, 95, 0.5);
+  background: #fff;
+  color: var(--ink);
+  transform: translateY(-1px);
+  box-shadow: 0 12px 22px -14px rgba(10, 124, 95, 0.55);
+}
+
+.google-btn svg {
+  flex: none;
+  display: block;
+}
+
+.account {
+  position: relative;
+}
+
+.account-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+  box-shadow: 0 6px 16px -14px rgba(11, 19, 32, 0.6);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.account-btn:hover,
+.account-btn[aria-expanded='true'] {
+  border-color: rgba(10, 124, 95, 0.45);
+  box-shadow: 0 10px 20px -14px rgba(10, 124, 95, 0.55);
+}
+
+.account-avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--paper-2);
+}
+
+.account-avatar-fallback {
+  background: linear-gradient(140deg, #0a7c5f, #0b3b6f);
+  color: #fff;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.account-name {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.account-caret {
+  color: var(--dim);
+  transition: transform 0.18s ease;
+}
+
+.account-btn[aria-expanded='true'] .account-caret {
+  transform: rotate(180deg);
+}
+
+.account-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 60;
+  width: 252px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 28px 60px -26px rgba(11, 19, 32, 0.5);
+}
+
+.account-id {
+  padding: 8px 8px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.account-id-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.account-id-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.account-id-text strong {
+  font-size: 12px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-id-text span {
+  font-size: 10.5px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-plan {
+  display: inline-block;
+  margin-top: 9px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.account-plan.is-pro {
+  color: var(--accent);
+  border-color: rgba(10, 124, 95, 0.35);
+  background: var(--accent-soft);
+}
+
+.account-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.account-item:hover {
+  background: var(--paper-2);
+}
+
+.account-item-hint {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--dim);
+}
+
+.account-item-danger {
+  color: #a33c10;
+}
+
+.account-item-danger:hover {
+  background: rgba(224, 74, 12, 0.08);
+}
+
+/* Hero banner ------------------------------------------------------ */
+
+.hero {
+  position: relative;
+  overflow: hidden;
+  margin: 26px 0 22px;
+  padding: 46px 44px 42px;
+  border: 0;
+  border-radius: 28px;
+  background:
+    radial-gradient(720px 320px at 100% 0%, rgba(56, 189, 150, 0.34), transparent 62%),
+    radial-gradient(520px 300px at 0% 100%, rgba(224, 74, 12, 0.22), transparent 60%),
+    linear-gradient(135deg, #0b1320 0%, #12263a 58%, #0c3d39 100%);
+  box-shadow: 0 34px 70px -40px rgba(11, 19, 32, 0.75);
+  color: #f2f6f8;
+}
+
+.hero::after {
+  content: '';
+  position: absolute;
+  right: -120px;
+  top: -120px;
+  width: 340px;
+  height: 340px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  pointer-events: none;
+}
+
+.eyebrow {
+  color: #7fe3c4;
+}
+
+.eyebrow::before {
+  background: #7fe3c4;
+}
+
+.hero h1 {
+  max-width: 18ch;
+  margin-top: 18px;
+  color: #fff;
+  font-size: clamp(38px, 4.8vw, 64px);
+}
+
+.hero h1 em {
+  color: #6fe0bd;
+}
+
+.lede {
+  max-width: 56ch;
+  color: rgba(236, 243, 247, 0.78);
+}
+
+.hero-notes {
+  margin-top: 24px;
+  color: rgba(236, 243, 247, 0.66);
+}
+
+.hero-notes span {
+  padding: 5px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.hero-notes span::before {
+  background: #7fe3c4;
+}
+
+.hero-notice {
+  margin: 18px 0 0;
+  padding: 10px 14px;
+  max-width: 62ch;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-left: 3px solid #ffb27a;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.07);
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgba(255, 244, 236, 0.92);
+}
+
+/* Panels and controls ---------------------------------------------- */
+
+.panel {
+  border-radius: 22px;
+  border-color: var(--line);
+  background: var(--card);
+  box-shadow: 0 26px 54px -44px rgba(11, 19, 32, 0.55);
+}
+
+.panel-head {
+  padding: 22px 24px 16px;
+}
+
+.panel-head h2 {
+  font-size: 16px;
+  letter-spacing: -0.01em;
+}
+
+.map-shell {
+  border-radius: 16px;
+}
+
+.wifi-panel {
+  border-radius: 16px;
+  background: var(--paper-2);
+}
+
+.btn.primary {
+  background: linear-gradient(135deg, #0a7c5f, #0c5a48);
+  box-shadow: 0 16px 30px -18px rgba(10, 124, 95, 0.85);
+}
+
+.btn.primary:hover:not(:disabled) {
+  box-shadow: 0 20px 34px -16px rgba(10, 124, 95, 0.75);
+}
+
+.map-btn,
+.select,
+.wifi-item,
+.wifi-input,
+.map-search-input,
+.map-legend,
+.map-empty,
+.map-note,
+.map-btn {
+  border-radius: 10px;
+}
+
+.map-btn.accent {
+  border-color: rgba(10, 124, 95, 0.4);
+  color: var(--accent);
+}
+
+.map-btn.accent:hover {
+  background: var(--accent-soft);
+}
+
+.switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.progress-track i {
+  background: linear-gradient(90deg, var(--accent), #3fb894 60%, var(--signal));
+}
+
+.notice {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.long-card,
+.trip-box {
+  border-radius: 14px;
+}
+
+.status-chip.is-live {
+  border-color: rgba(10, 124, 95, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.status-chip.is-live > span {
+  background: var(--accent);
+}
+
+.countdown {
+  color: var(--accent);
+}
+
+/* Pro panel extras ------------------------------------------------- */
+
+.account-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  min-width: 0;
+}
+
+.account-strip-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.account-strip-text strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.account-strip-text span {
+  font-size: 10.5px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pro-panel .long-card {
+  background: var(--paper-2);
+}
+
+.pro-btn {
+  border-radius: 10px;
+}
+
+.ad-slot {
+  border-style: dashed;
+  background: var(--paper-2);
+  box-shadow: none;
+}
+
+.ad-copy a {
+  color: var(--accent);
+}
+
+@media (max-width: 1080px) {
+  .hero {
+    padding: 38px 32px 34px;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar-inner {
+    height: 60px;
+  }
+
+  .hero {
+    margin: 16px 0 18px;
+    padding: 28px 20px 26px;
+    border-radius: 22px;
+  }
+
+  .hero h1 {
+    max-width: none;
+    font-size: clamp(32px, 9vw, 42px);
+  }
+
+  .account-name {
+    display: none;
+  }
+
+  .account-btn {
+    padding: 4px;
+  }
+
+  .account-caret {
+    display: none;
+  }
+
+  .google-btn {
+    padding: 8px 11px;
+    font-size: 11px;
+  }
+
+  .account-menu {
+    width: 236px;
+  }
+
+  .panel-head {
+    padding: 18px 16px 14px;
+  }
+
+  .hero-notes {
+    margin-top: 18px;
+    gap: 6px 8px;
+  }
+}

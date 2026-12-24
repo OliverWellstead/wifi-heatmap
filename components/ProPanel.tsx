@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { API_DAILY_LIMIT, proPriceLabel } from '@/lib/pro';
+import { AccountAvatar, GoogleGlyph } from './AccountMenu';
 import type { AuthUser, ProInfo } from '@/lib/types';
 
 function dateText(ms: number | null): string {
@@ -162,6 +163,16 @@ export default function ProPanel({
             <li>Cancel any time from the billing page.</li>
           </ul>
 
+          {user && (
+            <div className="account-strip">
+              <AccountAvatar user={user} size={34} />
+              <div className="account-strip-text">
+                <strong>{user.name}</strong>
+                <span>{user.email}</span>
+              </div>
+            </div>
+          )}
+
           {active ? (
             <>
               <p className="pro-status">
@@ -201,10 +212,14 @@ export default function ProPanel({
             </>
           ) : authConfigured ? (
             <>
-              <p className="pro-status">Sign in with Google first, then you can go Pro.</p>
+              <p className="pro-status">
+                Sign in with a Google account to save your plan and start Pro. The same account
+                also lets you add free Wi-Fi spots.
+              </p>
               <div className="pro-actions">
                 <a className="google-btn" href="/api/auth/google/start?next=/%23pro">
-                  Sign in with Google
+                  <GoogleGlyph />
+                  <span>Sign in with Google</span>
                 </a>
               </div>
             </>
