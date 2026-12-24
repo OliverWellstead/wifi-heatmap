@@ -22,6 +22,11 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Weak links still count**: slow probes are skipped, a timed-out download keeps the bytes that
   arrived, and a test with no usable reply is still stored at a very low score. Location lookup
   runs alongside the test and falls back to a cached or last shared position.
+- **Normal tests below the map**: three longer runs (8 s download speed, 20-probe latency over
+  about 10 s, and a 20 s stability test that checks speed and latency every second) show detail on
+  the page. Each test plots only its average as one point on the map.
+- **Location is optional for tests**: basic and normal tests run with location off or blocked.
+  A result is added to the map only when location sharing is on and a position is found.
 - **Place search and free Wi-Fi finder**: search any place (OpenStreetMap Nominatim, through the
   cached `/api/search` route) to move the map and sort community-logged free Wi-Fi spots by
   distance. Spots are public.
@@ -37,6 +42,7 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Anonymous tests**: running a test needs no account, and tests store no accounts, cookies,
   device IDs or IPs. Location sharing is on by default (the browser asks for permission), but it
   is optional, coarse (network-based, no GPS) and rounded to **2 decimals (~1 km)** on the server.
+  Tests without a location are not stored or plotted.
   Only managing free Wi-Fi spots needs Google sign-in. The session lives in a signed, HttpOnly
   cookie, and a spot stores the Google account id and display name of the person who added it.
 - **Server-side scoring**: the browser posts raw metrics; the server recomputes the 0–100 score
@@ -174,8 +180,8 @@ create table if not exists wifi_reports (
 - This is a **browser speed test**, not a wireless survey. It measures the path from the device to
   the server, including the local Wi-Fi link, the ISP and the server. It cannot see signal strength
   or distinguish Wi-Fi from Ethernet.
-- Only tests that shared a location appear on the map or in the stats. Anonymous tests are stored,
-  but they have no place to draw.
+- Only tests that shared a location appear on the map or in the stats. Tests without a location
+  stay on the device and are not stored.
 - Throughput is capped by the device, the browser and the hosting region. Treat the score as a
   relative quality signal, not a certified measurement.
 - Latency is HTTP round-trip time over an existing connection; jitter is the mean absolute change

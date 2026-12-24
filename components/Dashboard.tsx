@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Gauge from './Gauge';
 import HeatMap from './HeatMap';
+import LongTests from './LongTests';
 import Sparkline from './Sparkline';
 import WifiFinder from './WifiFinder';
 import {
   detectConnection,
   distanceKm,
+  geolocationPermission,
   getApproxLocation,
   locationErrorMessage,
   measureDownload,
@@ -23,7 +25,7 @@ import {
   type QueuedResult,
   type QueuedSpot,
 } from '@/lib/offline';
-import { computeQuality, gradeOf, roundTo, verdictOf } from '@/lib/quality';
+import { computeQuality, gradeOf, roundTo, verdictOf, type Metrics } from '@/lib/quality';
 import { formatCount, formatCountdown, timeAgo } from '@/lib/format';
 import type {
   AuthUser,
@@ -114,6 +116,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [error, setError] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [longBusy, setLongBusy] = useState(false);
+  const [notPlotted, setNotPlotted] = useState(false);
 
   const [auto, setAuto] = useState(true);
   const [intervalSec, setIntervalSec] = useState(60);
@@ -147,6 +151,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   const requestIdRef = useRef(0);
   const runningRef = useRef(false);
+  const longBusyRef = useRef(false);
   const autoRef = useRef(auto);
   const intervalRef = useRef(intervalSec);
   const shareRef = useRef(share);
@@ -460,6 +465,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
    */
   const resolveLocation = useCallback(
     async (useGps = false, allowStale = true): Promise<Coords | null> => {
+      // With location blocked, stop at once: basic tests do not need a place.
+      if ((await geolocationPermission()) === 'denied') return null;
       const attempts: Array<{ maximumAge: number; timeout: number; highAccuracy?: boolean }> = useGps
         ? [
             { maximumAge: 0, timeout: 15_000, highAccuracy: true },
@@ -524,7 +531,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   }, []);
 
   const runTest = useCallback(async () => {
-    if (runningRef.current) return;
+    if (runningRef.current || longBusyRef.current) return;
 
     runningRef.current = true;
     setRunning(true);
@@ -533,6 +540,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     setLive({});
     setError(null);
     setShareError(null);
+    setNotPlotted(false);
 
     const startedAt = Date.now();
 
@@ -618,8 +626,21 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         radiusKm = radiusFor(coords);
         result.lat = coords.lat;
         result.lng = coords.lng;
-      } else if (shareRef.current) {
-        setGeoNote('Location is not available. This test is shared without a place.');
+      } else {
+        setGeoNote(
+          shareRef.current
+            ? 'Location is off or not available. The test ran, but it is not on the map.'
+            : 'Location sharing is off. The test ran, but it is not on the map.',
+        );
+      }
+
+      // Tests work without location. Only located results are added to the map.
+      if (!coords) {
+        setNotPlotted(true);
+        setShareError(null);
+        setPhase('done');
+        setProgress(0);
+        return;
       }
 
       const payload: QueuedResult = {
@@ -725,7 +746,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   useEffect(() => {
     if (!hydrated) return;
     const runIfDue = () => {
-      if (!autoRef.current || runningRef.current) return;
+      if (!autoRef.current || runningRef.current || longBusyRef.current) return;
       const due = nextRunRef.current;
       if (due !== null && Date.now() >= due) void runTest();
     };
@@ -770,7 +791,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       setShare(false);
       setMe(null);
       geoRef.current = null;
-      setGeoNote('Location sharing is off. Tests still count, but stay anonymous.');
+      setGeoNote('Location sharing is off. Tests still run, but they are not added to the map.');
       return;
     }
 
@@ -854,6 +875,91 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   );
 
   /* ---------------------------------------------------------------- */
+  /* Longer tests                                                      */
+  /* ---------------------------------------------------------------- */
+
+  const handleLongBusy = useCallback((busy: boolean) => {
+    longBusyRef.current = busy;
+    setLongBusy(busy);
+  }, []);
+
+  /** Sends one result, or keeps it in the offline queue when the upload fails. */
+  const publishResult = useCallback(
+    async (payload: QueuedResult): Promise<{ shared: boolean; message: string }> => {
+      const browserOnline = typeof navigator === 'undefined' || navigator.onLine;
+      if (browserOnline) {
+        try {
+          const response = await fetch('/api/results', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (response.ok) {
+            await loadRef.current();
+            return { shared: true, message: 'The average is now on the shared map.' };
+          }
+          const data = (await response.json().catch(() => null)) as { error?: string } | null;
+          const message = data?.error ?? `Could not share this result (${response.status})`;
+          if (response.status < 500 && response.status !== 429) {
+            return { shared: false, message };
+          }
+          throw new Error(message);
+        } catch {
+          /* network drop or server error: use the offline queue below */
+        }
+      }
+      await addQueueItem('result', payload);
+      await refreshPending();
+      if (typeof navigator !== 'undefined' && navigator.onLine) void syncQueue();
+      return { shared: false, message: 'Saved on this device. The average will upload when you are online.' };
+    },
+    [refreshPending, syncQueue],
+  );
+
+  /** Plots a long-test average. Without location the result stays on the page only. */
+  const plotLongMetrics = useCallback(
+    async (metrics: Metrics, label: string): Promise<{ mapped: boolean; message: string }> => {
+      if (!shareRef.current) {
+        return {
+          mapped: false,
+          message: `${label} is kept on this page only. Turn on "Share approximate location" to plot it on the map.`,
+        };
+      }
+      if ((await geolocationPermission()) === 'denied') {
+        return {
+          mapped: false,
+          message: `${label} is kept on this page only. Location is blocked, so it was not plotted.`,
+        };
+      }
+      const coords = await resolveLocation(false, true);
+      if (!coords) {
+        return {
+          mapped: false,
+          message: `${label} is kept on this page only. Location is off, so it was not plotted.`,
+        };
+      }
+      setMe(coords);
+      const at = Date.now();
+      const payload: QueuedResult = {
+        downloadMbps: roundTo(metrics.downloadMbps, 2),
+        latencyMs: roundTo(metrics.latencyMs, 2),
+        jitterMs: roundTo(metrics.jitterMs, 2),
+        lat: coords.lat,
+        lng: coords.lng,
+        radiusKm: radiusFor(coords),
+        connection: connectionTag(),
+        kind: 'test',
+        note: label,
+        at,
+      };
+      rememberPosition(coords);
+      const published = await publishResult(payload);
+      return { mapped: published.shared, message: published.message };
+    },
+    [publishResult, radiusFor, rememberPosition, resolveLocation],
+  );
+
+  /* ---------------------------------------------------------------- */
   /* Derived values                                                    */
   /* ---------------------------------------------------------------- */
 
@@ -880,6 +986,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (phase === 'sharing') return 'Adding this device to the shared map…';
     if (phase === 'error') return error ?? 'The test could not finish.';
     if (phase === 'done') {
+      if (notPlotted) return 'Test complete. Shown here only — turn on location to plot tests.';
       const where = shareError ? 'Saved on this device.' : 'Shared with everyone.';
       if (last?.k === 'mobile') return `Light check done (mobile data, no download). ${where}`;
       if (last?.k === 'nosignal') return `No connection here. ${where}`;
@@ -888,7 +995,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (last?.k === 'mobile') return 'Last check: on mobile data, no download ran.';
     if (last) return `Last test ${timeAgo(last.ts)}.`;
     return 'Waiting for the first measurement.';
-  }, [phase, progress, error, last, clock, shareError]);
+  }, [phase, progress, error, last, clock, shareError, notPlotted]);
 
   const progressPct =
     phase === 'latency'
@@ -1103,7 +1210,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               type="button"
               className="btn primary"
               onClick={() => void runTest()}
-              disabled={running}
+              disabled={running || longBusy}
             >
               {running ? (
                 <>
@@ -1161,7 +1268,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                       ? 'Asking your browser…'
                       : share
                         ? 'On · rounded to about 1 km'
-                        : 'Off · tests stay anonymous'}
+                        : 'Off · tests run but stay off the map'}
                   </p>
                 </div>
                 <button
@@ -1249,6 +1356,21 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             </div>
           </aside>
         </div>
+
+        <LongTests
+          disabled={running}
+          initialMetrics={
+            last && (!last.k || last.k === 'test')
+              ? {
+                  downloadMbps: last.downloadMbps,
+                  latencyMs: last.latencyMs,
+                  jitterMs: last.jitterMs,
+                }
+              : null
+          }
+          onBusyChange={handleLongBusy}
+          onPlot={plotLongMetrics}
+        />
 
         <footer className="footer">
           <div className="footer-left">
