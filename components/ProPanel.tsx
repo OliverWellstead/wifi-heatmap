@@ -151,7 +151,9 @@ export default function ProPanel({
             {proPriceLabel()} per month · no ads · API access
           </p>
         </div>
-        <span className={`chip ${active ? 'ok' : 'amber'}`}>{active ? 'pro active' : 'free'}</span>
+        <span className={`chip ${active ? 'ok' : 'amber'}`}>
+          {active ? 'pro active' : user ? 'free plan' : 'not signed in'}
+        </span>
       </header>
 
       <div className="pro-grid">

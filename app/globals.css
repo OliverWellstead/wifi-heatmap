@@ -2374,15 +2374,15 @@ body::before {
   position: relative;
   overflow: hidden;
   margin: 26px 0 22px;
-  padding: 46px 44px 42px;
-  border: 0;
+  padding: 44px 44px 40px;
+  border: 1px solid var(--line);
   border-radius: 28px;
   background:
-    radial-gradient(720px 320px at 100% 0%, rgba(56, 189, 150, 0.34), transparent 62%),
-    radial-gradient(520px 300px at 0% 100%, rgba(224, 74, 12, 0.22), transparent 60%),
-    linear-gradient(135deg, #0b1320 0%, #12263a 58%, #0c3d39 100%);
-  box-shadow: 0 34px 70px -40px rgba(11, 19, 32, 0.75);
-  color: #f2f6f8;
+    radial-gradient(680px 300px at 100% 0%, rgba(10, 124, 95, 0.1), transparent 62%),
+    radial-gradient(460px 260px at 0% 100%, rgba(224, 74, 12, 0.06), transparent 60%),
+    var(--card);
+  box-shadow: 0 26px 54px -44px rgba(11, 19, 32, 0.55);
+  color: var(--ink);
 }
 
 .hero::after {
@@ -2393,61 +2393,61 @@ body::before {
   width: 340px;
   height: 340px;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(11, 19, 32, 0.07);
   pointer-events: none;
 }
 
 .eyebrow {
-  color: #7fe3c4;
+  color: var(--accent);
 }
 
 .eyebrow::before {
-  background: #7fe3c4;
+  background: var(--accent);
 }
 
 .hero h1 {
   max-width: 18ch;
   margin-top: 18px;
-  color: #fff;
+  color: var(--ink);
   font-size: clamp(38px, 4.8vw, 64px);
 }
 
 .hero h1 em {
-  color: #6fe0bd;
+  color: var(--accent);
 }
 
 .lede {
   max-width: 56ch;
-  color: rgba(236, 243, 247, 0.78);
+  color: var(--muted);
 }
 
 .hero-notes {
   margin-top: 24px;
-  color: rgba(236, 243, 247, 0.66);
+  color: var(--dim);
 }
 
 .hero-notes span {
   padding: 5px 11px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid var(--line);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--paper-2);
 }
 
 .hero-notes span::before {
-  background: #7fe3c4;
+  background: var(--signal);
 }
 
 .hero-notice {
   margin: 18px 0 0;
   padding: 10px 14px;
   max-width: 62ch;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-left: 3px solid #ffb27a;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--signal);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(224, 74, 12, 0.06);
   font-size: 12px;
   line-height: 1.5;
-  color: rgba(255, 244, 236, 0.92);
+  color: #8a4a12;
 }
 
 /* Panels and controls ---------------------------------------------- */
