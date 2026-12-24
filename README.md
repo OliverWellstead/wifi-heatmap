@@ -10,8 +10,12 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
   11 km) and then tries the finer grid again.
 - **Dots when zoomed in**: point dots show only when zoomed in (zoom 6 and above). When zoomed
   out, the map shows only the heat layer.
-- **Periodic tests**: seven latency probes plus a ~3 MB streamed download, on a 1 min / 5 min /
-  15 min / 1 hr schedule (default 1 min). Background tabs pause and resume when visible.
+- **Periodic tests**: seven latency probes plus a streamed download of up to 2 MB (stopped early
+  once 700 ms and 300 KB have arrived, so slow links use much less data), on 15 s / 30 s / 1 min /
+  2 min / 5 min / 10 min / 15 min / 30 min / 1 hr schedules (default 1 min). Tests keep running
+  while the tab is hidden where the phone allows it, and a missed test runs as soon as the page is
+  shown again. Phones that lock or sleep the page stop it; a browser cannot fully run in the
+  background with the screen off.
 - **Shared map**: every located test is stored server-side and read by all clients, refreshed every
   15 seconds. Heat is wider (2–10 km radius by distance moved) and clipped to land so it does not
   paint the sea.
@@ -178,5 +182,5 @@ create table if not exists wifi_reports (
   between successive probes.
 - Tests are identified only by a coarse grid cell. A determined client can still submit false data;
   there is no authentication by design.
-- Each browser test uses ~3 MB. A 1-minute interval on a metered connection is not a good idea —
-  the 5-minute default is deliberate.
+- Each browser test streams up to 2 MB (less on slow links, none on mobile data). A 1-minute
+  interval on a metered connection is still heavy; use a longer interval there.

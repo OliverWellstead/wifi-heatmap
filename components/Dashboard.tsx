@@ -34,7 +34,10 @@ import type {
   WifiSpot,
 } from '@/lib/types';
 
-const TEST_BYTES = 3_000_000;
+const TEST_BYTES = 2_000_000;
+// Stop the download once this much data and time has passed; the speed is clear by then.
+const TEST_MIN_MS = 700;
+const TEST_MIN_BYTES = 300_000;
 const BATCH_SIZE = 25;
 const MAX_HISTORY = 120;
 const NO_SIGNAL = { downloadMbps: 0.001, latencyMs: 120_000, jitterMs: 120_000 };
@@ -53,7 +56,6 @@ const INTERVALS = [
 
 type Phase = 'idle' | 'latency' | 'download' | 'sharing' | 'done' | 'error';
 type LiveMetrics = Partial<Pick<TestResult, 'downloadMbps' | 'latencyMs' | 'jitterMs'>>;
-type WakeLockLike = { release: () => Promise<void> };
 type ResultItem = Extract<QueueItem, { type: 'result' }>;
 type SpotItem = Extract<QueueItem, { type: 'spot' }>;
 
@@ -195,7 +197,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     const refresh = () => {
       if (document.visibilityState === 'visible') void loadRef.current();
     };
-    const poll = window.setInterval(refresh, 15_000);
+    const poll = window.setInterval(refresh, 30_000);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       window.clearInterval(poll);
@@ -204,7 +206,9 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   }, []);
 
   useEffect(() => {
-    const tick = window.setInterval(() => setClock((value) => value + 1), 20_000);
+    const tick = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setClock((value) => value + 1);
+    }, 60_000);
     return () => window.clearInterval(tick);
   }, []);
 
@@ -224,7 +228,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     void loadWifi();
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadWifi();
-    }, 60_000);
+    }, 120_000);
     return () => window.clearInterval(id);
   }, [loadWifi, user]);
 
@@ -422,7 +426,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     });
     const id = window.setInterval(() => {
       if (navigator.onLine && pendingRef.current.length > 0) void syncQueue();
-    }, 15_000);
+    }, 30_000);
     return () => {
       disposed = true;
       window.clearInterval(id);
@@ -462,7 +466,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             { maximumAge: 0, timeout: 8_000, highAccuracy: false },
           ]
         : [
-            { maximumAge: 0, timeout: 10_000 },
+            // Reuse a fix from the last 30 s when the browser has one, so the radio stays off.
+            { maximumAge: 30_000, timeout: 10_000 },
             // GPS also works with no internet, so it is the fallback.
             { maximumAge: 0, timeout: 12_000, highAccuracy: true },
             { maximumAge: 1_800_000, timeout: 6_000 },
@@ -567,7 +572,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               setLive((current) => ({ ...current, downloadMbps: sample.mbps }));
             },
             latencyMs,
-            { bytes: TEST_BYTES },
+            { bytes: TEST_BYTES, minDurationMs: TEST_MIN_MS, minBytes: TEST_MIN_BYTES },
           );
           downloadReplied = true;
         } catch {
@@ -715,53 +720,22 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (autoRef.current) void runTest();
   }, [hydrated, runTest]);
 
+  // Keep testing when the page is hidden, as far as the phone allows. Hidden tabs
+  // get slower timers, so also check at once when the page is shown again.
   useEffect(() => {
     if (!hydrated) return;
-    const id = window.setInterval(() => {
+    const runIfDue = () => {
       if (!autoRef.current || runningRef.current) return;
-      if (document.visibilityState !== 'visible') return;
       const due = nextRunRef.current;
       if (due !== null && Date.now() >= due) void runTest();
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [hydrated, runTest]);
-
-  /* ---------------------------------------------------------------- */
-  /* Wake lock                                                         */
-  /* ---------------------------------------------------------------- */
-
-  // Keep the screen on while auto-test is on (the browser pauses hidden tabs).
-  useEffect(() => {
-    if (!hydrated || !auto) return;
-    let disposed = false;
-    let lock: WakeLockLike | null = null;
-    const request = async () => {
-      try {
-        const wakeLock = (
-          navigator as Navigator & { wakeLock?: { request: (type: string) => Promise<WakeLockLike> } }
-        ).wakeLock;
-        if (!wakeLock) return;
-        const next = await wakeLock.request('screen');
-        if (disposed) {
-          void next.release().catch(() => {});
-          return;
-        }
-        lock = next;
-      } catch {
-        /* wake lock is optional */
-      }
     };
-    void request();
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void request();
-    };
-    document.addEventListener('visibilitychange', onVisible);
+    const id = window.setInterval(runIfDue, 1000);
+    document.addEventListener('visibilitychange', runIfDue);
     return () => {
-      disposed = true;
-      document.removeEventListener('visibilitychange', onVisible);
-      if (lock) void lock.release().catch(() => {});
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', runIfDue);
     };
-  }, [hydrated, auto]);
+  }, [hydrated, runTest]);
 
   /* ---------------------------------------------------------------- */
   /* Actions                                                           */
@@ -1001,10 +975,10 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               each result onto a shared heatmap. All results show together.
             </p>
             <div className="hero-notes">
-              <span>~3 MB per test</span>
+              <span>up to 2 MB per test</span>
               <span>every {intervalLabel}</span>
               <span>logs dead zones offline</span>
-              <span>pauses in background tabs</span>
+              <span>keeps testing when hidden</span>
             </div>
           </div>
         </section>
@@ -1260,7 +1234,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                   'Auto-test off'
                 )}
               </span>
-              <span>~3 MB / test</span>
+              <span>up to 2 MB / test</span>
             </div>
 
             {geoNote && <p className="notice">{geoNote}</p>}

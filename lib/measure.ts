@@ -70,14 +70,18 @@ export async function measureLatency(
 /**
  * Streams a generated payload and measures the bytes actually received.
  * If the transfer times out, the partial measurement is still used.
+ * With minDurationMs and minBytes set, the download stops early once the speed
+ * is clear, so a slow link does not have to send the full file.
  */
 export async function measureDownload(
   onProgress: (sample: DownloadSample) => void,
   latencyMs: number,
-  options: { bytes?: number; timeoutMs?: number } = {},
+  options: { bytes?: number; timeoutMs?: number; minDurationMs?: number; minBytes?: number } = {},
 ): Promise<number> {
   const bytes = options.bytes ?? 3_000_000;
   const timeoutMs = options.timeoutMs ?? 25_000;
+  const minDurationMs = options.minDurationMs ?? 0;
+  const minBytes = options.minBytes ?? 0;
 
   const controller = new AbortController();
   let timedOut = false;
@@ -117,6 +121,17 @@ export async function measureDownload(
               fraction: Math.min(1, received / bytes),
               mbps: (received * 8) / seconds / 1e6,
             });
+          }
+
+          // Data saving: stop once enough time and bytes have arrived to know the speed.
+          if (
+            minDurationMs > 0 &&
+            received >= minBytes &&
+            now - started - latencyMs >= minDurationMs
+          ) {
+            controller.abort();
+            void reader.cancel().catch(() => {});
+            break;
           }
         }
       } catch {
