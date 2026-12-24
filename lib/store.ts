@@ -2,6 +2,7 @@ import { Pool } from 'pg';
 import { computeQuality, roundTo } from './quality';
 import {
   normalizeKind,
+  type ApiKeyRecord,
   type MeasurementKind,
   type MeasurementRow,
   type RecentTest,
@@ -9,6 +10,7 @@ import {
   type Snapshot,
   type SnapshotPoint,
   type SnapshotStats,
+  type SubscriptionRecord,
   type TestResult,
   type WifiSpot,
   type WifiSpotInput,
@@ -55,6 +57,28 @@ const SCHEMA = `
     created_at timestamptz not null default now(),
     primary key (spot_id, reporter_sub)
   );
+  create table if not exists subscriptions (
+    user_sub text primary key,
+    stripe_customer_id text,
+    stripe_subscription_id text,
+    status text not null default 'inactive',
+    current_period_end bigint,
+    updated_at bigint not null default 0
+  );
+  create index if not exists subscriptions_customer_idx on subscriptions (stripe_customer_id);
+  create index if not exists subscriptions_subscription_idx on subscriptions (stripe_subscription_id);
+  create table if not exists api_keys (
+    id text primary key,
+    user_sub text not null,
+    key_hash text not null unique,
+    prefix text not null,
+    created_at bigint not null,
+    revoked_at bigint,
+    day text,
+    day_count integer not null default 0,
+    last_used_at bigint
+  );
+  create index if not exists api_keys_user_idx on api_keys (user_sub);
 `;
 
 /**
@@ -364,6 +388,42 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
       )`,
     )
     .run();
+  await db
+    .prepare(
+      `create table if not exists subscriptions (
+        user_sub text primary key,
+        stripe_customer_id text,
+        stripe_subscription_id text,
+        status text not null default 'inactive',
+        current_period_end integer,
+        updated_at integer not null default 0
+      )`,
+    )
+    .run();
+  await db
+    .prepare('create index if not exists subscriptions_customer_idx on subscriptions (stripe_customer_id)')
+    .run();
+  await db
+    .prepare(
+      'create index if not exists subscriptions_subscription_idx on subscriptions (stripe_subscription_id)',
+    )
+    .run();
+  await db
+    .prepare(
+      `create table if not exists api_keys (
+        id text primary key,
+        user_sub text not null,
+        key_hash text not null unique,
+        prefix text not null,
+        created_at integer not null,
+        revoked_at integer,
+        day text,
+        day_count integer not null default 0,
+        last_used_at integer
+      )`,
+    )
+    .run();
+  await db.prepare('create index if not exists api_keys_user_idx on api_keys (user_sub)').run();
   d1SchemaReady = true;
 }
 
@@ -1207,4 +1267,483 @@ function median(sortedValues: number[]): number {
       ? (sortedValues[middle - 1] + sortedValues[middle]) / 2
       : sortedValues[middle];
   return Math.round(value);
+}
+
+/* ------------------------------------------------------------------ */
+/* Pro subscriptions and API keys                                      */
+/* ------------------------------------------------------------------ */
+
+type MemorySubscription = SubscriptionRecord & { updatedAt: number };
+type MemoryApiKey = ApiKeyRecord & { keyHash: string };
+
+const SUBSCRIPTIONS: MemorySubscription[] = [];
+const API_KEYS: MemoryApiKey[] = [];
+
+function toSubscriptionRecord(
+  row: Record<string, unknown> | null | undefined,
+): SubscriptionRecord | null {
+  if (!row || row.user_sub == null) return null;
+  return {
+    userSub: String(row.user_sub),
+    stripeCustomerId: row.stripe_customer_id == null ? null : String(row.stripe_customer_id),
+    stripeSubscriptionId:
+      row.stripe_subscription_id == null ? null : String(row.stripe_subscription_id),
+    status: String(row.status ?? 'inactive'),
+    currentPeriodEnd: row.current_period_end == null ? null : Number(row.current_period_end),
+  };
+}
+
+function toApiKeyRecord(row: Record<string, unknown> | null | undefined): ApiKeyRecord | null {
+  if (!row || row.id == null) return null;
+  return {
+    id: String(row.id),
+    userSub: String(row.user_sub ?? ''),
+    prefix: String(row.prefix ?? ''),
+    createdAt: Number(row.created_at ?? 0),
+    revokedAt: row.revoked_at == null ? null : Number(row.revoked_at),
+    day: row.day == null ? null : String(row.day),
+    dayCount: Number(row.day_count ?? 0),
+    lastUsedAt: row.last_used_at == null ? null : Number(row.last_used_at),
+  };
+}
+
+export async function getSubscription(userSub: string): Promise<SubscriptionRecord | null> {
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const row = await d1
+        .prepare(
+          `select user_sub, stripe_customer_id, stripe_subscription_id, status, current_period_end
+           from subscriptions where user_sub = ?`,
+        )
+        .bind(userSub)
+        .first<Record<string, unknown>>();
+      return toSubscriptionRecord(row);
+    } catch (error) {
+      console.error('[signal] d1 subscription read failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `select user_sub, stripe_customer_id, stripe_subscription_id, status, current_period_end
+         from subscriptions where user_sub = $1`,
+        [userSub],
+      );
+      return toSubscriptionRecord(rows[0]);
+    } catch (error) {
+      console.error('[signal] subscription query failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const memory = SUBSCRIPTIONS.find((row) => row.userSub === userSub);
+  if (!memory) return null;
+  return {
+    userSub: memory.userSub,
+    stripeCustomerId: memory.stripeCustomerId,
+    stripeSubscriptionId: memory.stripeSubscriptionId,
+    status: memory.status,
+    currentPeriodEnd: memory.currentPeriodEnd,
+  };
+}
+
+export async function saveSubscription(input: SubscriptionRecord): Promise<void> {
+  const updatedAt = Date.now();
+
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      await d1
+        .prepare(
+          `insert into subscriptions (user_sub, stripe_customer_id, stripe_subscription_id, status, current_period_end, updated_at)
+           values (?, ?, ?, ?, ?, ?)
+           on conflict(user_sub) do update set
+             stripe_customer_id = coalesce(excluded.stripe_customer_id, subscriptions.stripe_customer_id),
+             stripe_subscription_id = coalesce(excluded.stripe_subscription_id, subscriptions.stripe_subscription_id),
+             status = excluded.status,
+             current_period_end = excluded.current_period_end,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(
+          input.userSub,
+          input.stripeCustomerId,
+          input.stripeSubscriptionId,
+          input.status,
+          input.currentPeriodEnd,
+          updatedAt,
+        )
+        .run();
+      return;
+    } catch (error) {
+      console.error('[signal] d1 subscription write failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      await pool.query(
+        `insert into subscriptions (user_sub, stripe_customer_id, stripe_subscription_id, status, current_period_end, updated_at)
+         values ($1, $2, $3, $4, $5, $6)
+         on conflict (user_sub) do update set
+           stripe_customer_id = coalesce(excluded.stripe_customer_id, subscriptions.stripe_customer_id),
+           stripe_subscription_id = coalesce(excluded.stripe_subscription_id, subscriptions.stripe_subscription_id),
+           status = excluded.status,
+           current_period_end = excluded.current_period_end,
+           updated_at = excluded.updated_at`,
+        [
+          input.userSub,
+          input.stripeCustomerId,
+          input.stripeSubscriptionId,
+          input.status,
+          input.currentPeriodEnd,
+          updatedAt,
+        ],
+      );
+      return;
+    } catch (error) {
+      console.error('[signal] subscription write failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const existing = SUBSCRIPTIONS.find((row) => row.userSub === input.userSub);
+  if (existing) {
+    existing.stripeCustomerId = input.stripeCustomerId ?? existing.stripeCustomerId;
+    existing.stripeSubscriptionId = input.stripeSubscriptionId ?? existing.stripeSubscriptionId;
+    existing.status = input.status;
+    existing.currentPeriodEnd = input.currentPeriodEnd;
+    existing.updatedAt = updatedAt;
+  } else {
+    SUBSCRIPTIONS.push({ ...input, updatedAt });
+  }
+}
+
+/** Finds the account for a Stripe customer or subscription id. */
+export async function findSubscriptionByStripe(ids: {
+  customerId?: string | null;
+  subscriptionId?: string | null;
+}): Promise<SubscriptionRecord | null> {
+  const customerId = ids.customerId ?? null;
+  const subscriptionId = ids.subscriptionId ?? null;
+  if (!customerId && !subscriptionId) return null;
+
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const row = await d1
+        .prepare(
+          `select user_sub, stripe_customer_id, stripe_subscription_id, status, current_period_end
+           from subscriptions
+           where stripe_subscription_id = ? or stripe_customer_id = ?
+           limit 1`,
+        )
+        .bind(subscriptionId, customerId)
+        .first<Record<string, unknown>>();
+      return toSubscriptionRecord(row);
+    } catch (error) {
+      console.error('[signal] d1 subscription lookup failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `select user_sub, stripe_customer_id, stripe_subscription_id, status, current_period_end
+         from subscriptions
+         where stripe_subscription_id = $1 or stripe_customer_id = $2
+         limit 1`,
+        [subscriptionId, customerId],
+      );
+      return toSubscriptionRecord(rows[0]);
+    } catch (error) {
+      console.error('[signal] subscription lookup failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const memory = SUBSCRIPTIONS.find(
+    (row) =>
+      (subscriptionId != null && row.stripeSubscriptionId === subscriptionId) ||
+      (customerId != null && row.stripeCustomerId === customerId),
+  );
+  if (!memory) return null;
+  return {
+    userSub: memory.userSub,
+    stripeCustomerId: memory.stripeCustomerId,
+    stripeSubscriptionId: memory.stripeSubscriptionId,
+    status: memory.status,
+    currentPeriodEnd: memory.currentPeriodEnd,
+  };
+}
+
+/** Replaces the active API key of an account with a new one. */
+export async function createApiKey(input: {
+  id: string;
+  userSub: string;
+  keyHash: string;
+  prefix: string;
+  createdAt: number;
+}): Promise<void> {
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      await d1
+        .prepare('update api_keys set revoked_at = ? where user_sub = ? and revoked_at is null')
+        .bind(input.createdAt, input.userSub)
+        .run();
+      await d1
+        .prepare(
+          `insert into api_keys (id, user_sub, key_hash, prefix, created_at, revoked_at, day, day_count, last_used_at)
+           values (?, ?, ?, ?, ?, null, null, 0, null)`,
+        )
+        .bind(input.id, input.userSub, input.keyHash, input.prefix, input.createdAt)
+        .run();
+      return;
+    } catch (error) {
+      console.error('[signal] d1 api key write failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      await pool.query(
+        'update api_keys set revoked_at = $1 where user_sub = $2 and revoked_at is null',
+        [input.createdAt, input.userSub],
+      );
+      await pool.query(
+        `insert into api_keys (id, user_sub, key_hash, prefix, created_at, revoked_at, day, day_count, last_used_at)
+         values ($1, $2, $3, $4, $5, null, null, 0, null)`,
+        [input.id, input.userSub, input.keyHash, input.prefix, input.createdAt],
+      );
+      return;
+    } catch (error) {
+      console.error('[signal] api key write failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  for (const key of API_KEYS) {
+    if (key.userSub === input.userSub && key.revokedAt == null) key.revokedAt = input.createdAt;
+  }
+  API_KEYS.push({
+    id: input.id,
+    userSub: input.userSub,
+    prefix: input.prefix,
+    createdAt: input.createdAt,
+    revokedAt: null,
+    day: null,
+    dayCount: 0,
+    lastUsedAt: null,
+    keyHash: input.keyHash,
+  });
+}
+
+/** The active (not revoked) API key summary for an account. */
+export async function getApiKey(userSub: string): Promise<ApiKeyRecord | null> {
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const row = await d1
+        .prepare(
+          `select id, user_sub, prefix, created_at, revoked_at, day, day_count, last_used_at
+           from api_keys where user_sub = ? and revoked_at is null
+           order by created_at desc limit 1`,
+        )
+        .bind(userSub)
+        .first<Record<string, unknown>>();
+      return toApiKeyRecord(row);
+    } catch (error) {
+      console.error('[signal] d1 api key read failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `select id, user_sub, prefix, created_at, revoked_at, day, day_count, last_used_at
+         from api_keys where user_sub = $1 and revoked_at is null
+         order by created_at desc limit 1`,
+        [userSub],
+      );
+      return toApiKeyRecord(rows[0]);
+    } catch (error) {
+      console.error('[signal] api key query failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const memory = API_KEYS.filter((key) => key.userSub === userSub && key.revokedAt == null).sort(
+    (a, b) => b.createdAt - a.createdAt,
+  )[0];
+  return memory
+    ? {
+        id: memory.id,
+        userSub: memory.userSub,
+        prefix: memory.prefix,
+        createdAt: memory.createdAt,
+        revokedAt: memory.revokedAt,
+        day: memory.day,
+        dayCount: memory.dayCount,
+        lastUsedAt: memory.lastUsedAt,
+      }
+    : null;
+}
+
+export async function getApiKeyByHash(keyHash: string): Promise<ApiKeyRecord | null> {
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const row = await d1
+        .prepare(
+          `select id, user_sub, prefix, created_at, revoked_at, day, day_count, last_used_at
+           from api_keys where key_hash = ? limit 1`,
+        )
+        .bind(keyHash)
+        .first<Record<string, unknown>>();
+      return toApiKeyRecord(row);
+    } catch (error) {
+      console.error('[signal] d1 api key lookup failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `select id, user_sub, prefix, created_at, revoked_at, day, day_count, last_used_at
+         from api_keys where key_hash = $1 limit 1`,
+        [keyHash],
+      );
+      return toApiKeyRecord(rows[0]);
+    } catch (error) {
+      console.error('[signal] api key lookup failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const memory = API_KEYS.find((key) => key.keyHash === keyHash);
+  return memory
+    ? {
+        id: memory.id,
+        userSub: memory.userSub,
+        prefix: memory.prefix,
+        createdAt: memory.createdAt,
+        revokedAt: memory.revokedAt,
+        day: memory.day,
+        dayCount: memory.dayCount,
+        lastUsedAt: memory.lastUsedAt,
+      }
+    : null;
+}
+
+export async function revokeApiKeys(userSub: string): Promise<boolean> {
+  const now = Date.now();
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      await d1
+        .prepare('update api_keys set revoked_at = ? where user_sub = ? and revoked_at is null')
+        .bind(now, userSub)
+        .run();
+      return true;
+    } catch (error) {
+      console.error('[signal] d1 api key revoke failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      await pool.query(
+        'update api_keys set revoked_at = $1 where user_sub = $2 and revoked_at is null',
+        [now, userSub],
+      );
+      return true;
+    } catch (error) {
+      console.error('[signal] api key revoke failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  let changed = false;
+  for (const key of API_KEYS) {
+    if (key.userSub === userSub && key.revokedAt == null) {
+      key.revokedAt = now;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Counts one API request for today and returns the new daily count. */
+export async function incrementApiUsage(id: string, day: string): Promise<number> {
+  const now = Date.now();
+  const d1 = await getD1();
+  if (d1) {
+    try {
+      await ensureD1Schema(d1);
+      const row = await d1
+        .prepare(
+          `update api_keys
+           set day_count = case when day = ? then day_count + 1 else 1 end,
+               day = ?,
+               last_used_at = ?
+           where id = ?
+           returning day_count`,
+        )
+        .bind(day, day, now, id)
+        .first<{ day_count: number }>();
+      return Number(row?.day_count ?? 1);
+    } catch (error) {
+      console.error('[signal] d1 api usage write failed, falling back', error);
+    }
+  }
+
+  const pool = await getPool();
+  if (pool) {
+    try {
+      const { rows } = await pool.query<{ day_count: number }>(
+        `update api_keys
+         set day_count = case when day = $2 then day_count + 1 else 1 end,
+             day = $2,
+             last_used_at = $3
+         where id = $1
+         returning day_count`,
+        [id, day, now],
+      );
+      return Number(rows[0]?.day_count ?? 1);
+    } catch (error) {
+      console.error('[signal] api usage write failed, falling back to memory', error);
+    } finally {
+      await closePool(pool);
+    }
+  }
+
+  const key = API_KEYS.find((item) => item.id === id);
+  if (!key) return 1;
+  key.dayCount = key.day === day ? key.dayCount + 1 : 1;
+  key.day = day;
+  key.lastUsedAt = now;
+  return key.dayCount;
 }

@@ -33,6 +33,11 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
   the page. Each test plots only its average as one point on the map.
 - **Location is optional for tests**: basic and normal tests run with location off or blocked.
   A result is added to the map only when location sharing is on and a position is found.
+- **SIGNAL Pro**: a $2/month subscription (AUD, via Stripe Checkout) that removes ads and
+  unlocks a read-only API key with up to 100 requests a day. Pro needs a Google sign-in. The
+  billing page lets a member change or cancel the plan. No card data touches this app.
+- **Ads**: free visitors see an ad slot below the map. Pro members do not see it. Add the ad
+  code in `components/AdSlot.tsx`; the slot hides itself for Pro members.
 - **Place search and free Wi-Fi finder**: search any place (OpenStreetMap Nominatim, through the
   cached `/api/search` route) to move the map and sort community-logged free Wi-Fi spots by
   distance. Spots are public.
@@ -108,6 +113,32 @@ pass 10,000 rows, or a snapshot read takes longer than 500 ms, the snapshot swit
 averaged cells for 10 minutes to stay fast; all raw rows are kept. Free Wi-Fi spots that are
 removed or reported 3 times are hidden, not deleted.
 
+### SIGNAL Pro billing (Stripe)
+
+Pro costs $2 per month in AUD. The amount and the API daily limit are in `lib/pro.ts`.
+
+1. Create a Stripe account and copy the **secret key** (`sk_live_...` or `sk_test_...`).
+2. Add a webhook endpoint at `https://signal.oliverwellstead.com/api/pro/webhook` with these
+   events: `checkout.session.completed`, `customer.subscription.created`,
+   `customer.subscription.updated`, `customer.subscription.deleted`.
+3. Copy the webhook **signing secret** (`whsec_...`).
+4. Set the two secrets on the Worker (or in `.env.local` for local work):
+
+   ```bash
+   npx wrangler secret put STRIPE_SECRET_KEY
+   npx wrangler secret put STRIPE_WEBHOOK_SECRET
+   ```
+
+Without these secrets the Pro panel shows that billing is not set up yet. Pro needs Google
+sign-in, because the subscription is tied to the Google account. Stripe sends subscription
+status changes to the webhook, and the app stores only the status, customer id, subscription id
+and period end in the `subscriptions` table. API keys are stored as SHA-256 hashes in `api_keys`.
+
+API use: send `Authorization: Bearer <key>` (or `?key=<key>`) to `GET /api/v1/results`. Each
+key gets 100 requests per UTC day. The route returns `401` for a bad key, `403` when the Pro
+subscription is not active and `429` when the daily limit is used. `X-RateLimit-*` headers show
+the limit, remaining requests and reset time.
+
 ### Google sign-in (for adding Wi-Fi spots)
 
 1. In Google Cloud Console, create an OAuth client ID of type **Web application**.
@@ -143,6 +174,13 @@ as before.
 | `GET /api/auth/google/start` | Starts Google sign-in. |
 | `GET /api/auth/google/callback` | Google callback; sets the signed session cookie. |
 | `POST /api/auth/logout` | Clears the signed session cookie. |
+| `POST /api/pro/checkout` | Starts the $2/month Pro checkout. Google sign-in required. |
+| `POST /api/pro/portal` | Opens the Stripe billing portal for a Pro member. |
+| `POST /api/pro/webhook` | Receives Stripe subscription events (signed). |
+| `GET /api/pro/api-key` | Reads the Pro API key summary for the signed-in user. |
+| `POST /api/pro/api-key` | Creates or replaces the Pro API key. Key is shown once. |
+| `DELETE /api/pro/api-key` | Revokes the Pro API key. |
+| `GET /api/v1/results` | Pro API: heatmap points, stats and recent tests. Needs a Pro key. 100 requests a day. |
 
 `POST /api/results` is limited to 40 tests per minute per address. Payloads must be under 4 KB.
 
@@ -179,6 +217,27 @@ create table if not exists wifi_reports (
   reporter_sub text not null,
   created_at timestamptz not null default now(),
   primary key (spot_id, reporter_sub)
+);
+
+create table if not exists subscriptions (
+  user_sub text primary key,
+  stripe_customer_id text,
+  stripe_subscription_id text,
+  status text not null default 'inactive',
+  current_period_end bigint,
+  updated_at bigint not null default 0
+);
+
+create table if not exists api_keys (
+  id text primary key,
+  user_sub text not null,
+  key_hash text not null unique,
+  prefix text not null,
+  created_at bigint not null,
+  revoked_at bigint,
+  day text,
+  day_count integer not null default 0,
+  last_used_at bigint
 );
 ```
 

@@ -1786,6 +1786,119 @@ body::before {
 }
 
 /* ------------------------------------------------------------------ */
+/* Pro subscription and ad slot                                        */
+/* ------------------------------------------------------------------ */
+
+.pro-panel {
+  margin-top: 20px;
+}
+
+.pro-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 0 22px 20px;
+}
+
+.pro-plan h3,
+.pro-api h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.pro-benefits {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.pro-status {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pro-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.pro-btn {
+  width: auto;
+  min-height: 34px;
+  padding: 8px 14px;
+}
+
+.pro-key {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(16, 21, 27, 0.06);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.pro-api code {
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.pro-note {
+  margin: 0 22px 16px;
+}
+
+.ad-slot {
+  margin-top: 20px;
+}
+
+.ad-slot-inner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+}
+
+.ad-label {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 5px;
+}
+
+.ad-copy {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+@media (max-width: 1080px) {
+  .pro-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .pro-grid {
+    padding: 0 16px 16px;
+  }
+
+  .pro-note {
+    margin: 0 16px 14px;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Trip mode, offline queue and trip export                            */
 /* ------------------------------------------------------------------ */
 

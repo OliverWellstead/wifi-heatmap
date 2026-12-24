@@ -1,9 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AdSlot from './AdSlot';
 import Gauge from './Gauge';
 import HeatMap from './HeatMap';
 import LongTests from './LongTests';
+import ProPanel from './ProPanel';
 import Sparkline from './Sparkline';
 import WifiFinder from './WifiFinder';
 import {
@@ -31,6 +33,7 @@ import { formatCount, formatCountdown, timeAgo } from '@/lib/format';
 import type {
   AuthUser,
   MeasurementKind,
+  ProInfo,
   Snapshot,
   SnapshotPoint,
   TestResult,
@@ -141,6 +144,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authConfigured, setAuthConfigured] = useState(false);
+  const [pro, setPro] = useState<ProInfo | null>(null);
   const [wifiSpots, setWifiSpots] = useState<WifiSpot[]>([]);
   const [spotCoords, setSpotCoords] = useState<Coords | null>(null);
   const [pickingSpot, setPickingSpot] = useState(false);
@@ -254,23 +258,27 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     return () => window.clearInterval(id);
   }, [loadWifi, user]);
 
-  /* Sign-in state (Google). */
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/auth/me', { cache: 'no-store' })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data: { configured?: boolean; user?: AuthUser | null } | null) => {
-        if (cancelled || !data) return;
-        setAuthConfigured(Boolean(data.configured));
-        setUser(data.user ?? null);
-      })
-      .catch(() => {
-        /* Sign-in state stays off; the rest of the page still works. */
-      });
-    return () => {
-      cancelled = true;
-    };
+  /* Sign-in state (Google) and Pro plan. */
+  const loadAccount = useCallback(async () => {
+    try {
+      const response = await fetch('/api/auth/me', { cache: 'no-store' });
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        configured?: boolean;
+        user?: AuthUser | null;
+        pro?: ProInfo | null;
+      };
+      setAuthConfigured(Boolean(data.configured));
+      setUser(data.user ?? null);
+      setPro(data.pro ?? null);
+    } catch {
+      /* Sign-in state stays off; the rest of the page still works. */
+    }
   }, []);
+
+  useEffect(() => {
+    void loadAccount();
+  }, [loadAccount]);
 
   const signOut = useCallback(async () => {
     try {
@@ -279,6 +287,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       /* Clear the local state anyway. */
     }
     setUser(null);
+    setPro(null);
   }, []);
 
   /* Service worker: caches the page shell, map tiles and chunks for offline use. */
@@ -1459,6 +1468,8 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           </aside>
         </div>
 
+        <AdSlot pro={Boolean(pro?.active)} />
+
         <LongTests
           disabled={running}
           initialMetrics={
@@ -1472,6 +1483,13 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           }
           onBusyChange={handleLongBusy}
           onPlot={plotLongMetrics}
+        />
+
+        <ProPanel
+          user={user}
+          authConfigured={authConfigured}
+          pro={pro}
+          onRefresh={loadAccount}
         />
 
         <footer className="footer">

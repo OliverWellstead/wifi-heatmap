@@ -82,6 +82,41 @@ export type AuthUser = {
   picture?: string | null;
 };
 
+export type SubscriptionRecord = {
+  userSub: string;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  status: string;
+  /** End of the paid period, ms since epoch. */
+  currentPeriodEnd: number | null;
+};
+
+export type ApiKeyRecord = {
+  id: string;
+  userSub: string;
+  prefix: string;
+  createdAt: number;
+  revokedAt: number | null;
+  /** UTC day (YYYY-MM-DD) and requests used that day. */
+  day: string | null;
+  dayCount: number;
+  lastUsedAt: number | null;
+};
+
+/** Pro plan state returned by /api/auth/me. */
+export type ProInfo = {
+  active: boolean;
+  status: string | null;
+  currentPeriodEnd: number | null;
+  billingConfigured: boolean;
+  apiKey: {
+    prefix: string;
+    createdAt: number;
+    usedToday: number;
+    dailyLimit: number;
+  } | null;
+};
+
 export type WifiSpotInput = {
   name: string;
   password?: string | null;

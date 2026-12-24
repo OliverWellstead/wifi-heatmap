@@ -16,7 +16,7 @@ function isWorkersRuntime(): boolean {
  * Reads a secret from the Cloudflare binding first (Workers), then from
  * process.env (local Node dev and .dev.vars in wrangler preview).
  */
-async function readEnv(name: string): Promise<string> {
+export async function readEnv(name: string): Promise<string> {
   if (isWorkersRuntime()) {
     try {
       const { getCloudflareContext } = await import('@opennextjs/cloudflare');
