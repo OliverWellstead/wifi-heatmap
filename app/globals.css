@@ -1099,7 +1099,7 @@ body::before {
 }
 
 /* ------------------------------------------------------------------ */
-/* Place search, free Wi-Fi markers and finder                         */
+/* Place search                                                        */
 /* ------------------------------------------------------------------ */
 
 .map-search-wrap {
@@ -1223,289 +1223,6 @@ body::before {
   transform: rotate(-45deg);
 }
 
-.map-shell.is-picking .leaflet-container {
-  cursor: crosshair;
-}
-
-.wifi-marker {
-  background: transparent;
-  border: 0;
-}
-
-.wifi-pin {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 2px solid #fff;
-  border-radius: 50%;
-  background: #0f8f72;
-  color: #fff;
-  box-shadow: 0 4px 12px -4px rgba(16, 21, 27, 0.7);
-}
-
-.wifi-pin svg {
-  display: block;
-  width: 14px;
-  height: 14px;
-}
-
-.wifi-pop-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.wifi-pop-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #0f8f72;
-}
-
-.wifi-pop-place {
-  margin-top: 4px;
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.wifi-pop-pass {
-  margin-top: 4px;
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
-  word-break: break-all;
-}
-
-.wifi-pop-pass code {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--paper);
-  color: var(--ink);
-  font-family: inherit;
-}
-
-.wifi-panel {
-  margin: 12px 14px 14px;
-  padding: 14px 16px 12px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--paper-2);
-}
-
-.wifi-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.wifi-title h3 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.wifi-form {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-
-.wifi-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  width: 100%;
-}
-
-.wifi-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 10px;
-  color: var(--muted);
-}
-
-.wifi-input {
-  padding: 7px 9px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--card);
-  color: var(--ink);
-  font: inherit;
-  font-size: 11.5px;
-  outline: none;
-}
-
-.wifi-input:focus {
-  border-color: rgba(41, 70, 224, 0.55);
-}
-
-.wifi-locate {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-height: 31px;
-}
-
-.wifi-coords {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  color: var(--dim);
-}
-
-.wifi-hint {
-  margin: 0;
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--dim);
-}
-
-.wifi-notice {
-  margin: 10px 0 0;
-}
-
-.wifi-list-tools {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 12px;
-}
-
-.wifi-filter {
-  flex: 1;
-  min-width: 0;
-}
-
-.wifi-count {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  color: var(--dim);
-  white-space: nowrap;
-}
-
-.wifi-empty {
-  margin: 12px 0 0;
-  font-size: 11px;
-  line-height: 1.55;
-  color: var(--dim);
-}
-
-.wifi-list {
-  list-style: none;
-  margin: 12px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 230px;
-  overflow-y: auto;
-}
-
-.wifi-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  background: var(--card);
-  color: var(--ink);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.wifi-item:hover {
-  border-color: var(--line-strong);
-}
-
-.wifi-row {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-}
-
-.wifi-row .wifi-item {
-  flex: 1;
-  min-width: 0;
-}
-
-.wifi-row-actions {
-  display: flex;
-  align-items: center;
-}
-
-.wifi-action {
-  padding: 6px 9px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--card);
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 9px;
-  letter-spacing: 0.04em;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.wifi-action:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  color: var(--ink);
-}
-
-.wifi-action:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.wifi-action.danger:hover:not(:disabled) {
-  border-color: rgba(217, 83, 11, 0.45);
-  color: #9a5410;
-}
-
-.wifi-item-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.wifi-item-main strong {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.wifi-item-place {
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.wifi-item-meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-family: var(--mono);
-  font-size: 9.5px;
-  color: var(--dim);
-}
-
-.wifi-item-pass {
-  color: var(--muted);
-}
-
 /* ------------------------------------------------------------------ */
 /* Responsive                                                          */
 /* ------------------------------------------------------------------ */
@@ -1597,10 +1314,6 @@ body::before {
     top: 48px;
     left: 9px;
     width: min(260px, calc(100% - 18px));
-  }
-
-  .wifi-fields {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .map-legend {
@@ -2044,20 +1757,6 @@ body::before {
   background: #7e848d;
 }
 
-.wifi-pop-note {
-  margin-top: 4px;
-  font-size: 10.5px;
-  color: var(--ink);
-}
-
-.wifi-item-note {
-  color: var(--muted);
-}
-
-.wifi-item-wait {
-  color: var(--signal);
-}
-
 @media (max-width: 720px) {
   .map-tools {
     align-items: flex-start;
@@ -2472,11 +2171,6 @@ body::before {
   border-radius: 16px;
 }
 
-.wifi-panel {
-  border-radius: 16px;
-  background: var(--paper-2);
-}
-
 .btn.primary {
   background: linear-gradient(135deg, #0a7c5f, #0c5a48);
   box-shadow: 0 16px 30px -18px rgba(10, 124, 95, 0.85);
@@ -2488,8 +2182,6 @@ body::before {
 
 .map-btn,
 .select,
-.wifi-item,
-.wifi-input,
 .map-search-input,
 .map-legend,
 .map-empty,

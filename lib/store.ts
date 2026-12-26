@@ -12,8 +12,6 @@ import {
   type SnapshotStats,
   type SubscriptionRecord,
   type TestResult,
-  type WifiSpot,
-  type WifiSpotInput,
 } from './types';
 
 /** Optional time window (ms since epoch) for a trip view or export. */
@@ -37,26 +35,6 @@ const SCHEMA = `
   alter table measurements add column if not exists note text;
   create index if not exists measurements_created_at_idx on measurements (created_at desc);
   create index if not exists measurements_geo_idx on measurements (lat, lng);
-  create table if not exists wifi_spots (
-    id bigserial primary key,
-    created_at timestamptz not null default now(),
-    name text not null,
-    password text,
-    place text,
-    lat double precision not null,
-    lng double precision not null
-  );
-  alter table wifi_spots add column if not exists owner_sub text;
-  alter table wifi_spots add column if not exists owner_name text;
-  alter table wifi_spots add column if not exists deleted_at timestamptz;
-  alter table wifi_spots add column if not exists note text;
-  create index if not exists wifi_spots_created_at_idx on wifi_spots (created_at desc);
-  create table if not exists wifi_reports (
-    spot_id bigint not null,
-    reporter_sub text not null,
-    created_at timestamptz not null default now(),
-    primary key (spot_id, reporter_sub)
-  );
   create table if not exists subscriptions (
     user_sub text primary key,
     stripe_customer_id text,
@@ -90,7 +68,6 @@ const DENSE_ROWS = 10_000;
 const SLOW_MS = 500;
 const MAX_POINTS = 4000;
 const COARSE_HOLD_MS = 10 * 60_000;
-const REPORT_HIDE_AT = 3;
 
 let coarseUntil = 0;
 
@@ -346,28 +323,10 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
   await db
     .prepare('create index if not exists measurements_geo_idx on measurements (lat, lng)')
     .run();
-  await db
-    .prepare(
-      `create table if not exists wifi_spots (
-        id integer primary key autoincrement,
-        created_at integer not null,
-        name text not null,
-        password text,
-        place text,
-        note text,
-        lat real not null,
-        lng real not null
-      )`,
-    )
-    .run();
   for (const sql of [
         'alter table measurements add column radius_km real',
     'alter table measurements add column kind text',
     'alter table measurements add column note text',
-    'alter table wifi_spots add column owner_sub text',
-    'alter table wifi_spots add column owner_name text',
-    'alter table wifi_spots add column deleted_at integer',
-    'alter table wifi_spots add column note text',
   ]) {
     try {
       await db.prepare(sql).run();
@@ -375,19 +334,6 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
       // Column already exists.
     }
   }
-  await db
-    .prepare('create index if not exists wifi_spots_created_at_idx on wifi_spots (created_at desc)')
-    .run();
-  await db
-    .prepare(
-      `create table if not exists wifi_reports (
-        spot_id integer not null,
-        reporter_sub text not null,
-        created_at integer not null,
-        primary key (spot_id, reporter_sub)
-      )`,
-    )
-    .run();
   await db
     .prepare(
       `create table if not exists subscriptions (
@@ -511,24 +457,6 @@ async function d1Snapshot(db: D1DatabaseLike, range?: Range): Promise<Snapshot> 
 const MEMORY: Row[] = [];
 let memoryId = 1;
 
-type MemorySpot = {
-  id: string;
-  ts: number;
-  name: string;
-  password: string | null;
-  place: string | null;
-  note: string | null;
-  lat: number;
-  lng: number;
-  ownerSub: string | null;
-  ownerName: string | null;
-  deletedAt: number | null;
-  reporters: Set<string>;
-};
-
-const WIFI_MEMORY: MemorySpot[] = [];
-let wifiMemoryId = 1;
-
 /* ------------------------------------------------------------------ */
 /* Writes                                                              */
 /* ------------------------------------------------------------------ */
@@ -651,329 +579,6 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
   if (MEMORY.length > 5000) MEMORY.splice(0, MEMORY.length - 5000);
 
   return { id, ts, downloadMbps, latencyMs, jitterMs, quality, lat, lng, k: kind };
-}
-
-/* ------------------------------------------------------------------ */
-/* Free Wi-Fi spots                                                    */
-/* ------------------------------------------------------------------ */
-
-function normalizeSpotText(value: string | null | undefined, max: number): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim().slice(0, max);
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function toWifiSpot(
-  row: Record<string, unknown>,
-  viewerSub: string | null | undefined,
-): WifiSpot {
-  const ownerSub = row.owner_sub == null ? null : String(row.owner_sub);
-  return {
-    id: String(row.id),
-    ts: Number(row.ts),
-    name: String(row.name ?? ''),
-    password: row.password == null ? null : String(row.password),
-    place: row.place == null ? null : String(row.place),
-    note: row.note == null ? null : String(row.note),
-    lat: Number(row.lat),
-    lng: Number(row.lng),
-    by: row.owner_name == null ? null : String(row.owner_name),
-    reports: Number(row.reports ?? 0),
-    reported: Boolean(row.reported),
-    mine: ownerSub != null && viewerSub != null && ownerSub === viewerSub,
-  };
-}
-
-export async function getWifiSpots(viewerSub?: string | null): Promise<WifiSpot[]> {
-  const viewer = viewerSub ?? '';
-
-  const d1 = await getD1();
-  if (d1) {
-    try {
-      await ensureD1Schema(d1);
-      const result = await d1
-        .prepare(
-          `select s.id as id, s.created_at as ts, s.name, s.password, s.place, s.note,
-                  round(s.lat, 4) as lat, round(s.lng, 4) as lng,
-                  s.owner_sub as owner_sub, s.owner_name as owner_name,
-                  (select count(*) from wifi_reports r where r.spot_id = s.id) as reports,
-                  exists(select 1 from wifi_reports r2 where r2.spot_id = s.id and r2.reporter_sub = ?) as reported
-           from wifi_spots s
-           where s.deleted_at is null
-             and (select count(*) from wifi_reports r where r.spot_id = s.id) < ?
-           order by s.created_at desc
-           limit 2000`,
-        )
-        .bind(viewer, REPORT_HIDE_AT)
-        .all<Record<string, unknown>>();
-      return result.results.map((row) => toWifiSpot(row, viewerSub));
-    } catch (error) {
-      console.error('[signal] d1 wifi read failed, falling back', error);
-    }
-  }
-
-  const pool = await getPool();
-  if (pool) {
-    try {
-      const { rows } = await pool.query<Record<string, unknown>>(
-        `select s.id::text as id, (extract(epoch from s.created_at) * 1000)::float8 as ts,
-                s.name, s.password, s.place, s.note, round(s.lat::numeric, 4)::float8 as lat,
-                round(s.lng::numeric, 4)::float8 as lng,
-                s.owner_sub as owner_sub, s.owner_name as owner_name,
-                (select count(*) from wifi_reports r where r.spot_id = s.id)::int as reports,
-                exists(select 1 from wifi_reports r2 where r2.spot_id = s.id and r2.reporter_sub = $1) as reported
-         from wifi_spots s
-         where s.deleted_at is null
-           and (select count(*) from wifi_reports r where r.spot_id = s.id) < $2
-         order by s.created_at desc
-         limit 2000`,
-        [viewer, REPORT_HIDE_AT],
-      );
-      return rows.map((row) => toWifiSpot(row, viewerSub));
-    } catch (error) {
-      console.error('[signal] wifi query failed, falling back to memory', error);
-    } finally {
-      await closePool(pool);
-    }
-  }
-
-  return WIFI_MEMORY.filter(
-    (spot) => spot.deletedAt == null && spot.reporters.size < REPORT_HIDE_AT,
-  )
-    .sort((a, b) => b.ts - a.ts)
-    .map((spot) => ({
-      id: spot.id,
-      ts: spot.ts,
-      name: spot.name,
-      password: spot.password,
-      place: spot.place,
-      note: spot.note,
-      lat: spot.lat,
-      lng: spot.lng,
-      by: spot.ownerName,
-      reports: spot.reporters.size,
-      reported: viewerSub != null && spot.reporters.has(viewerSub),
-      mine: viewerSub != null && spot.ownerSub === viewerSub,
-    }));
-}
-
-export async function saveWifiSpot(
-  input: WifiSpotInput,
-  owner: { sub: string; name: string },
-): Promise<WifiSpot> {
-  const name = normalizeSpotText(input.name, 60) ?? '';
-  if (!name) throw new Error('Wi-Fi name is required');
-  const password = normalizeSpotText(input.password, 100);
-  const place = normalizeSpotText(input.place, 80);
-  const note = normalizeSpotText(input.note, 140);
-  const lat = roundTo(input.lat, 4);
-  const lng = roundTo(input.lng, 4);
-  const ts = clampTimestamp(input.at);
-
-  const d1 = await getD1();
-  if (d1) {
-    try {
-      await ensureD1Schema(d1);
-      const row = await d1
-        .prepare(
-          `insert into wifi_spots (created_at, name, password, place, note, lat, lng, owner_sub, owner_name)
-           values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           returning id`,
-        )
-        .bind(ts, name, password, place, note, lat, lng, owner.sub, owner.name)
-        .first<{ id: number | string }>();
-      return {
-        id: String(row?.id ?? ts),
-        ts,
-        name,
-        password,
-        place,
-        note,
-        lat,
-        lng,
-        by: owner.name,
-        reports: 0,
-        reported: false,
-        mine: true,
-      };
-    } catch (error) {
-      console.error('[signal] d1 wifi write failed, falling back', error);
-    }
-  }
-
-  const pool = await getPool();
-  if (pool) {
-    try {
-      const { rows } = await pool.query<{ id: string; ts: number }>(
-        `insert into wifi_spots (created_at, name, password, place, note, lat, lng, owner_sub, owner_name)
-         values (to_timestamp($1 / 1000.0), $2, $3, $4, $5, $6, $7, $8, $9)
-         returning id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts`,
-        [ts, name, password, place, note, lat, lng, owner.sub, owner.name],
-      );
-      return {
-        id: rows[0].id,
-        ts: Number(rows[0].ts),
-        name,
-        password,
-        place,
-        note,
-        lat,
-        lng,
-        by: owner.name,
-        reports: 0,
-        reported: false,
-        mine: true,
-      };
-    } finally {
-      await closePool(pool);
-    }
-  }
-
-  const spot: MemorySpot = {
-    id: String(wifiMemoryId++),
-    ts,
-    name,
-    password,
-    place,
-    note,
-    lat,
-    lng,
-    ownerSub: owner.sub,
-    ownerName: owner.name,
-    deletedAt: null,
-    reporters: new Set(),
-  };
-  WIFI_MEMORY.push(spot);
-  if (WIFI_MEMORY.length > 2000) WIFI_MEMORY.splice(0, WIFI_MEMORY.length - 2000);
-  return {
-    id: spot.id,
-    ts: spot.ts,
-    name: spot.name,
-    password: spot.password,
-    place: spot.place,
-    note: spot.note,
-    lat: spot.lat,
-    lng: spot.lng,
-    by: spot.ownerName,
-    reports: 0,
-    reported: false,
-    mine: true,
-  };
-}
-
-/** Soft-removes a spot. Only the person who added it can remove it. */
-export async function deleteWifiSpot(id: string, ownerSub: string): Promise<boolean> {
-  if (!/^\d+$/.test(id)) return false;
-
-  const d1 = await getD1();
-  if (d1) {
-    try {
-      await ensureD1Schema(d1);
-      const row = await d1
-        .prepare(
-          `update wifi_spots set deleted_at = ?
-           where id = ? and owner_sub = ? and deleted_at is null
-           returning id`,
-        )
-        .bind(Date.now(), Number(id), ownerSub)
-        .first<{ id: number }>();
-      return row != null;
-    } catch (error) {
-      console.error('[signal] d1 wifi remove failed, falling back', error);
-    }
-  }
-
-  const pool = await getPool();
-  if (pool) {
-    try {
-      const { rowCount } = await pool.query(
-        `update wifi_spots set deleted_at = now()
-         where id = $1::bigint and owner_sub = $2 and deleted_at is null`,
-        [id, ownerSub],
-      );
-      return (rowCount ?? 0) > 0;
-    } catch (error) {
-      console.error('[signal] wifi remove failed, falling back to memory', error);
-    } finally {
-      await closePool(pool);
-    }
-  }
-
-  const spot = WIFI_MEMORY.find(
-    (item) => item.id === id && item.ownerSub === ownerSub && item.deletedAt == null,
-  );
-  if (!spot) return false;
-  spot.deletedAt = Date.now();
-  return true;
-}
-
-/**
- * Adds one report from a signed-in person. A spot with enough reports is
- * hidden from the list but its row is kept.
- */
-export async function reportWifiSpot(
-  id: string,
-  reporterSub: string,
-): Promise<{ reports: number; hidden: boolean } | null> {
-  if (!/^\d+$/.test(id)) return null;
-
-  const d1 = await getD1();
-  if (d1) {
-    try {
-      await ensureD1Schema(d1);
-      const spot = await d1
-        .prepare('select id from wifi_spots where id = ? and deleted_at is null')
-        .bind(Number(id))
-        .first<{ id: number }>();
-      if (!spot) return null;
-      await d1
-        .prepare(
-          'insert or ignore into wifi_reports (spot_id, reporter_sub, created_at) values (?, ?, ?)',
-        )
-        .bind(Number(id), reporterSub, Date.now())
-        .run();
-      const count = await d1
-        .prepare('select count(*) as reports from wifi_reports where spot_id = ?')
-        .bind(Number(id))
-        .first<{ reports: number }>();
-      const reports = Number(count?.reports ?? 0);
-      return { reports, hidden: reports >= REPORT_HIDE_AT };
-    } catch (error) {
-      console.error('[signal] d1 wifi report failed, falling back', error);
-    }
-  }
-
-  const pool = await getPool();
-  if (pool) {
-    try {
-      const spot = await pool.query(
-        'select id from wifi_spots where id = $1::bigint and deleted_at is null',
-        [id],
-      );
-      if (spot.rows.length === 0) return null;
-      await pool.query(
-        `insert into wifi_reports (spot_id, reporter_sub)
-         values ($1::bigint, $2)
-         on conflict do nothing`,
-        [id, reporterSub],
-      );
-      const count = await pool.query<{ reports: number }>(
-        'select count(*)::int as reports from wifi_reports where spot_id = $1::bigint',
-        [id],
-      );
-      const reports = Number(count.rows[0]?.reports ?? 0);
-      return { reports, hidden: reports >= REPORT_HIDE_AT };
-    } catch (error) {
-      console.error('[signal] wifi report failed, falling back to memory', error);
-    } finally {
-      await closePool(pool);
-    }
-  }
-
-  const spot = WIFI_MEMORY.find((item) => item.id === id && item.deletedAt == null);
-  if (!spot) return null;
-  spot.reporters.add(reporterSub);
-  return { reports: spot.reporters.size, hidden: spot.reporters.size >= REPORT_HIDE_AT };
 }
 
 /* ------------------------------------------------------------------ */

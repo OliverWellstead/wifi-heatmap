@@ -8,7 +8,6 @@ import HeatMap from './HeatMap';
 import LongTests from './LongTests';
 import ProPanel from './ProPanel';
 import Sparkline from './Sparkline';
-import WifiFinder from './WifiFinder';
 import {
   detectLinkState,
   distanceKm,
@@ -27,7 +26,6 @@ import {
   listQueue,
   type QueueItem,
   type QueuedResult,
-  type QueuedSpot,
 } from '@/lib/offline';
 import { computeQuality, gradeOf, roundTo, verdictOf, type Metrics } from '@/lib/quality';
 import { formatCount, formatCountdown, timeAgo } from '@/lib/format';
@@ -38,7 +36,6 @@ import type {
   Snapshot,
   SnapshotPoint,
   TestResult,
-  WifiSpot,
 } from '@/lib/types';
 
 const TEST_BYTES = 2_000_000;
@@ -64,7 +61,6 @@ const INTERVALS = [
 type Phase = 'idle' | 'latency' | 'download' | 'sharing' | 'done' | 'error';
 type LiveMetrics = Partial<Pick<TestResult, 'downloadMbps' | 'latencyMs' | 'jitterMs'>>;
 type ResultItem = Extract<QueueItem, { type: 'result' }>;
-type SpotItem = Extract<QueueItem, { type: 'spot' }>;
 
 /** Connection label from the browser, when it tells us (mostly Android Chrome). */
 function connectionTag(): string {
@@ -98,25 +94,6 @@ function pendingResultToPoint(payload: QueuedResult): SnapshotPoint | null {
   };
 }
 
-function pendingSpotToSpot(item: SpotItem, by: string | null): WifiSpot {
-  const payload = item.payload;
-  return {
-    id: `local-${item.id}`,
-    ts: payload.at,
-    name: payload.name,
-    password: payload.password,
-    place: payload.place,
-    note: payload.note,
-    lat: payload.lat,
-    lng: payload.lng,
-    by,
-    reports: 0,
-    reported: false,
-    mine: false,
-    pending: true,
-  };
-}
-
 export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [snapshot, setSnapshot] = useState<Snapshot>(initial);
   const [loading, setLoading] = useState(false);
@@ -147,15 +124,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [authConfigured, setAuthConfigured] = useState(false);
   const [authNote, setAuthNote] = useState('');
   const [pro, setPro] = useState<ProInfo | null>(null);
-  const [wifiSpots, setWifiSpots] = useState<WifiSpot[]>([]);
-  const [spotCoords, setSpotCoords] = useState<Coords | null>(null);
-  const [pickingSpot, setPickingSpot] = useState(false);
-  const [placeAnchor, setPlaceAnchor] = useState<{ lat: number; lng: number; label: string } | null>(
-    null,
-  );
-  const [focusRequest, setFocusRequest] = useState<{ lat: number; lng: number; id: number } | null>(
-    null,
-  );
 
   /* Offline queue and notes for the manual dead-zone marks. */
   const [online, setOnline] = useState(true);
@@ -170,7 +138,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [pending, setPending] = useState<QueueItem[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [actionNote, setActionNote] = useState('');
-  const [spotFormKey, setSpotFormKey] = useState(0);
 
   const requestIdRef = useRef(0);
   const runningRef = useRef(false);
@@ -182,7 +149,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const geoRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
   const loadRef = useRef<() => Promise<void>>(async () => {});
   const startedRef = useRef(false);
-  const focusIdRef = useRef(0);
   const pendingRef = useRef<QueueItem[]>([]);
   const syncingRef = useRef(false);
 
@@ -239,26 +205,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     }, 60_000);
     return () => window.clearInterval(tick);
   }, []);
-
-  /* Community free Wi-Fi spots. */
-  const loadWifi = useCallback(async () => {
-    try {
-      const response = await fetch('/api/wifi', { cache: 'no-store' });
-      if (!response.ok) return;
-      const data = (await response.json()) as { spots?: WifiSpot[] };
-      if (Array.isArray(data.spots)) setWifiSpots(data.spots);
-    } catch {
-      /* keep the last list */
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadWifi();
-    const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void loadWifi();
-    }, 120_000);
-    return () => window.clearInterval(id);
-  }, [loadWifi, user]);
 
   /* Sign-in state (Google) and Pro plan. */
   const loadAccount = useCallback(async () => {
@@ -418,7 +364,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     return items;
   }, []);
 
-  /** Uploads queued results in batches and queued Wi-Fi spots one by one. */
+  /** Uploads queued results in batches. */
   const syncQueue = useCallback(async () => {
     if (syncingRef.current) return;
     if (typeof navigator === 'undefined' || !navigator.onLine) return;
@@ -455,21 +401,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         progressed = true;
       }
 
-      const spots = items.filter((item): item is SpotItem => item.type === 'spot');
-      let spotsSynced = false;
-      for (const item of spots) {
-        const response = await fetch('/api/wifi', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(item.payload),
-        });
-        if (!response.ok) break;
-        await deleteQueueItems([item.id]);
-        progressed = true;
-        spotsSynced = true;
-      }
-      if (spotsSynced) await loadWifi();
-
       await refreshPending();
       if (progressed) await loadRef.current();
     } catch {
@@ -478,7 +409,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
       syncingRef.current = false;
       setSyncing(false);
     }
-  }, [loadWifi, refreshPending]);
+  }, [refreshPending]);
 
   useEffect(() => {
     let disposed = false;
@@ -954,37 +885,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     if (typeof navigator !== 'undefined' && navigator.onLine) void syncQueue();
   }, [resolveLocation, radiusFor, rememberPosition, refreshPending, syncQueue]);
 
-  const logWifi = useCallback(() => {
-    if (!authConfigured) {
-      setActionNote('Adding Wi-Fi spots needs Google sign-in setup first.');
-      return;
-    }
-    if (!user) {
-      setActionNote('Sign in with Google first, then tap Log this Wi-Fi.');
-      return;
-    }
-    setActionNote('Opening the Wi-Fi form and finding your location…');
-    setSpotFormKey((value) => value + 1);
-  }, [authConfigured, user]);
-
-  const queueSpot = useCallback(
-    async (spot: WifiSpot) => {
-      const payload: QueuedSpot = {
-        name: spot.name,
-        password: spot.password,
-        place: spot.place,
-        note: spot.note ?? null,
-        lat: spot.lat,
-        lng: spot.lng,
-        at: spot.ts,
-      };
-      await addQueueItem('spot', payload);
-      await refreshPending();
-      if (typeof navigator !== 'undefined' && navigator.onLine) void syncQueue();
-    },
-    [refreshPending, syncQueue],
-  );
-
   /* ---------------------------------------------------------------- */
   /* Longer tests                                                      */
   /* ---------------------------------------------------------------- */
@@ -1087,14 +987,10 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const grade = qualityValue == null ? null : gradeOf(qualityValue);
 
   const pendingResults = pending.filter((item): item is ResultItem => item.type === 'result');
-  const pendingSpots = pending
-    .filter((item): item is SpotItem => item.type === 'spot')
-    .map((item) => pendingSpotToSpot(item, user?.name ?? null));
   const pendingPoints = pendingResults
     .map((item) => pendingResultToPoint(item.payload))
     .filter((point): point is SnapshotPoint => point != null);
   const mapPoints = [...snapshot.points, ...pendingPoints];
-  const allSpots = [...pendingSpots, ...wifiSpots];
   const waitingResults = pendingResults.length;
 
   const phaseText = useMemo(() => {
@@ -1229,54 +1125,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               me={share ? me : null}
               loading={loading}
               focusKey={snapshot.stats.tests + pendingPoints.length}
-              wifiSpots={allSpots}
-              focusRequest={focusRequest}
-              onPlaceSelect={setPlaceAnchor}
-              picking={pickingSpot}
-              onMapClick={(coords) => {
-                if (!pickingSpot) return;
-                setSpotCoords({
-                  lat: roundTo(coords.lat, 4),
-                  lng: roundTo(coords.lng, 4),
-                });
-                setPickingSpot(false);
-              }}
-            />
-
-            <WifiFinder
-              spots={allSpots}
-              anchor={
-                placeAnchor ??
-                (share && me ? { lat: me.lat, lng: me.lng, label: 'your location' } : null)
-              }
-              me={share ? me : null}
-              coords={spotCoords}
-              onCoords={setSpotCoords}
-              picking={pickingSpot}
-              onPicking={setPickingSpot}
-              onFocus={(spot) => {
-                focusIdRef.current += 1;
-                setFocusRequest({ lat: spot.lat, lng: spot.lng, id: focusIdRef.current });
-              }}
-              onAdded={(spot) => {
-                setWifiSpots((previous) => [
-                  spot,
-                  ...previous.filter((item) => item.id !== spot.id),
-                ]);
-                setSpotCoords(null);
-                setPickingSpot(false);
-                focusIdRef.current += 1;
-                setFocusRequest({ lat: spot.lat, lng: spot.lng, id: focusIdRef.current });
-              }}
-              onQueued={(spot) => void queueSpot(spot)}
-              onRemoved={(id) =>
-                setWifiSpots((previous) => previous.filter((item) => item.id !== id))
-              }
-              onRefresh={() => void loadWifi()}
-              user={user}
-              authConfigured={authConfigured}
-              preferGps={false}
-              openFormKey={spotFormKey}
             />
 
           </section>
@@ -1430,9 +1278,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                   disabled={running}
                 >
                   No Wi-Fi here
-                </button>
-                <button type="button" className="map-btn" onClick={logWifi}>
-                  Log this Wi-Fi
                 </button>
               </div>
 

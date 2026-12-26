@@ -7,7 +7,7 @@ const SITE_TITLE = 'SIGNAL — a crowd-sourced Wi-Fi field atlas';
 const SITE_DESCRIPTION =
   'Open this page on any device and it keeps measuring download speed, latency and jitter, then shares the result on a live Wi-Fi quality heatmap that everyone sees.';
 const SOCIAL_DESCRIPTION =
-  'Every device is a Wi-Fi sensor. Open the page and it quietly tests your connection, then adds it to a shared heatmap. Search places and find free Wi-Fi too.';
+  'Every device is a Wi-Fi sensor. Open the page and it quietly tests your connection, then adds it to a shared heatmap. Search places to explore the map too.';
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
@@ -29,7 +29,7 @@ export const metadata: Metadata = {
         url: '/og.png',
         width: 1200,
         height: 630,
-        alt: 'SIGNAL — a crowd-sourced Wi-Fi field atlas and free Wi-Fi finder',
+        alt: 'SIGNAL — a crowd-sourced Wi-Fi field atlas',
       },
     ],
   },
@@ -40,7 +40,7 @@ export const metadata: Metadata = {
     images: [
       {
         url: '/og.png',
-        alt: 'SIGNAL — a crowd-sourced Wi-Fi field atlas and free Wi-Fi finder',
+        alt: 'SIGNAL — a crowd-sourced Wi-Fi field atlas',
       },
     ],
   },

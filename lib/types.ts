@@ -57,24 +57,6 @@ export type TestResult = {
   k?: MeasurementKind;
 };
 
-export type WifiSpot = {
-  id: string;
-  ts: number;
-  name: string;
-  password: string | null;
-  place: string | null;
-  note?: string | null;
-  lat: number;
-  lng: number;
-  /** Name of the signed-in person who added it; null for older spots. */
-  by: string | null;
-  reports: number;
-  reported: boolean;
-  mine: boolean;
-  /** True while the spot is only saved on this device and waits to upload. */
-  pending?: boolean;
-};
-
 export type AuthUser = {
   sub: string;
   name: string;
@@ -115,17 +97,6 @@ export type ProInfo = {
     usedToday: number;
     dailyLimit: number;
   } | null;
-};
-
-export type WifiSpotInput = {
-  name: string;
-  password?: string | null;
-  place?: string | null;
-  note?: string | null;
-  lat: number;
-  lng: number;
-  /** Time the spot was logged on the device (ms), for spots synced later. */
-  at?: number | null;
 };
 
 export type SaveInput = {

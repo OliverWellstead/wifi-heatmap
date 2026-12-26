@@ -2,8 +2,8 @@ import type { MeasurementKind } from './types';
 
 /**
  * Offline queue for the road trip.
- * Results and Wi-Fi spots are stored on the device (IndexedDB, with a
- * localStorage fallback) and uploaded when the connection comes back.
+ * Results are stored on the device (IndexedDB, with a localStorage
+ * fallback) and uploaded when the connection comes back.
  */
 
 export type QueuedResult = {
@@ -20,20 +20,7 @@ export type QueuedResult = {
   at: number;
 };
 
-export type QueuedSpot = {
-  name: string;
-  password: string | null;
-  place: string | null;
-  note: string | null;
-  lat: number;
-  lng: number;
-  /** Time the spot was logged on the device (ms). */
-  at: number;
-};
-
-export type QueueItem =
-  | { id: number; type: 'result'; payload: QueuedResult }
-  | { id: number; type: 'spot'; payload: QueuedSpot };
+export type QueueItem = { id: number; type: 'result'; payload: QueuedResult };
 
 const DB_NAME = 'signal-offline';
 const STORE = 'queue';
@@ -98,15 +85,12 @@ function txDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export async function addQueueItem(
-  type: 'result',
-  payload: QueuedResult,
-): Promise<QueueItem>;
-export async function addQueueItem(type: 'spot', payload: QueuedSpot): Promise<QueueItem>;
-export async function addQueueItem(
-  type: 'result' | 'spot',
-  payload: QueuedResult | QueuedSpot,
-): Promise<QueueItem> {
+/** Drops old queued Wi-Fi spots; only test results upload now. */
+function keepResults(items: QueueItem[]): QueueItem[] {
+  return items.filter((item) => (item as { type?: string }).type === 'result');
+}
+
+export async function addQueueItem(type: 'result', payload: QueuedResult): Promise<QueueItem> {
   const db = await openDb();
   if (db) {
     try {
@@ -114,14 +98,14 @@ export async function addQueueItem(
       const request = tx.objectStore(STORE).add({ type, payload });
       const key = await requestToPromise(request);
       await txDone(tx);
-      return { id: Number(key), type, payload } as QueueItem;
+      return { id: Number(key), type, payload };
     } catch {
       /* fall through to localStorage */
     }
   }
   const items = lsRead();
   const id = items.reduce((max, item) => Math.max(max, item.id), 0) + 1;
-  const item = { id, type, payload } as QueueItem;
+  const item = { id, type, payload };
   items.push(item);
   lsWrite(items);
   return item;
@@ -134,12 +118,12 @@ export async function listQueue(): Promise<QueueItem[]> {
       const tx = db.transaction(STORE, 'readonly');
       const items = await requestToPromise(tx.objectStore(STORE).getAll());
       await txDone(tx);
-      return (items as QueueItem[]).sort((a, b) => a.id - b.id);
+      return keepResults(items as QueueItem[]).sort((a, b) => a.id - b.id);
     } catch {
       /* fall through to localStorage */
     }
   }
-  return lsRead().sort((a, b) => a.id - b.id);
+  return keepResults(lsRead()).sort((a, b) => a.id - b.id);
 }
 
 export async function deleteQueueItems(ids: number[]): Promise<void> {

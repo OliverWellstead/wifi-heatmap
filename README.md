@@ -38,13 +38,8 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
   billing page lets a member change or cancel the plan. No card data touches this app.
 - **Ads**: free visitors see an ad slot below the map. Pro members do not see it. Add the ad
   code in `components/AdSlot.tsx`; the slot hides itself for Pro members.
-- **Place search and free Wi-Fi finder**: search any place (OpenStreetMap Nominatim, through the
-  cached `/api/search` route) to move the map and sort community-logged free Wi-Fi spots by
-  distance. Spots are public.
-- **Google sign-in for spots**: adding a free Wi-Fi spot needs a Google sign-in, which stops
-  anonymous spam. Only the person who added a spot can remove it, and any signed-in person can
-  report it. After 3 reports a spot is hidden from the list; its row is kept. Running speed tests
-  and viewing the map still needs no account.
+- **Place search**: search any place (OpenStreetMap Nominatim, through the cached `/api/search`
+  route) to move the map there. Running speed tests and viewing the map needs no account.
 - **Social preview**: `public/og.png` is served as the Open Graph and Twitter card image.
 - **Keyless**: plain OpenStreetMap tiles (no map key), browser geolocation (no key), and an
   optional Postgres URL (not an API key).
@@ -55,8 +50,7 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
   is optional, coarse (network-based, no GPS) and rounded to **2 decimals (~1 km)** on the server.
   Tests without a location are not stored or plotted.
   Tests on mobile data, with no network, or with Wi-Fi off are not stored or plotted.
-  Only managing free Wi-Fi spots needs Google sign-in. The session lives in a signed, HttpOnly
-  cookie, and a spot stores the Google account id and display name of the person who added it.
+  Starting Pro needs Google sign-in. The session lives in a signed, HttpOnly cookie.
 - **Server-side scoring**: the browser posts raw metrics; the server recomputes the 0–100 score
   (speed 45%, latency 35%, jitter 20%) and validates + rate-limits submissions.
 
@@ -110,8 +104,7 @@ while the D1 binding is used whenever it is present. Local `next dev` still uses
 
 The table grows by one row per test and **nothing is deleted automatically**. When mapped tests
 pass 10,000 rows, or a snapshot read takes longer than 500 ms, the snapshot switches to wider
-averaged cells for 10 minutes to stay fast; all raw rows are kept. Free Wi-Fi spots that are
-removed or reported 3 times are hidden, not deleted.
+averaged cells for 10 minutes to stay fast; all raw rows are kept.
 
 ### SIGNAL Pro billing (Stripe)
 
@@ -141,7 +134,7 @@ the limit, remaining requests and reset time.
 
 ### Google accounts
 
-A Google account is optional. It is needed to add or report free Wi-Fi spots and to start Pro.
+A Google account is optional. It is needed to start Pro.
 The top bar shows a **Sign in with Google** button when signed out. When signed in, it shows
 the Google name, photo and a small menu with the plan, Pro link and **Sign out**. The Pro panel
 shows the signed-in account too.
@@ -160,8 +153,7 @@ shows the signed-in account too.
    For local `next dev`, put the same three in `.env.local` (or `.dev.vars` for wrangler preview).
 
 Without the keys, the sign-in button still shows, but Google sign-in stops with a note that
-the owner must add the keys. `POST /api/wifi` and Pro checkout return 401. Tests and the map
-work as before.
+the owner must add the keys. Pro checkout returns 401. Tests and the map work as before.
 
 ## API
 
@@ -171,10 +163,6 @@ work as before.
 | `GET /api/throughput?bytes=N` | Streams incompressible random bytes (32 KB–8 MB) for the download test. |
 | `GET /api/results` | All-time heat points, recent tests and stats. |
 | `POST /api/results` | Stores one test. Body: `{ downloadMbps, latencyMs, jitterMs, lat?, lng?, radiusKm?, connection? }`. |
-| `GET /api/wifi` | Community-logged free Wi-Fi spots (hidden ones left out). |
-| `POST /api/wifi` | Adds a free Wi-Fi spot. Google sign-in required. Body: `{ name, password?, place?, lat, lng }`. |
-| `DELETE /api/wifi/[id]` | Hides a spot you added. Google sign-in required. |
-| `POST /api/wifi/[id]` | Reports a spot. Google sign-in required; 3 reports hide it. |
 | `GET /api/search?q=...` | Place search proxy (Nominatim) with a 10 minute cache and rate limit. |
 | `GET /api/auth/me` | Current signed-in user, and whether sign-in is set up. |
 | `GET /api/auth/google/start` | Starts Google sign-in. |
@@ -203,26 +191,6 @@ create table if not exists measurements (
   jitter_ms real not null,
   quality smallint not null check (quality between 0 and 100),
   connection text
-);
-
-create table if not exists wifi_spots (
-  id bigserial primary key,
-  created_at timestamptz not null default now(),
-  name text not null,
-  password text,
-  place text,
-  lat double precision not null,
-  lng double precision not null,
-  owner_sub text,
-  owner_name text,
-  deleted_at timestamptz
-);
-
-create table if not exists wifi_reports (
-  spot_id bigint not null,
-  reporter_sub text not null,
-  created_at timestamptz not null default now(),
-  primary key (spot_id, reporter_sub)
 );
 
 create table if not exists subscriptions (

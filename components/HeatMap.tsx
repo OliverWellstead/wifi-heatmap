@@ -6,12 +6,11 @@ import type { ImageOverlay, LayerGroup, Map as LeafletMap, Marker } from 'leafle
 import { gradeOf, qualityColor, qualityGradient, qualityRgb } from '@/lib/quality';
 import { timeAgo } from '@/lib/format';
 import { loadLandMask, type LandMask, type LandTester } from '@/lib/land';
-import type { SnapshotPoint, WifiSpot } from '@/lib/types';
+import type { SnapshotPoint } from '@/lib/types';
 import { getApproxLocation, locationErrorMessage, type Coords } from '@/lib/measure';
 
 type Bounds = { west: number; east: number; north: number; south: number };
 type PlaceAnchor = { lat: number; lng: number; label: string };
-type FocusRequest = { lat: number; lng: number; id: number } | null;
 
 const MAX_LAT = 85.05112878;
 // A fully transparent 1x1 PNG (alpha 0).
@@ -22,15 +21,6 @@ function mercatorY(lat: number): number {
   const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
   const radians = (clamped * Math.PI) / 180;
   return Math.log(Math.tan(Math.PI / 4 + radians / 2));
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 /**
@@ -198,54 +188,26 @@ function popupHtml(point: SnapshotPoint): string {
   </div>`;
 }
 
-function wifiPopupHtml(spot: WifiSpot): string {
-  const place = spot.place ? `<div class="wifi-pop-place">${escapeHtml(spot.place)}</div>` : '';
-  const note = spot.note ? `<div class="wifi-pop-note">${escapeHtml(spot.note)}</div>` : '';
-  const password = spot.password
-    ? `<div class="wifi-pop-pass">Password: <code>${escapeHtml(spot.password)}</code></div>`
-    : '<div class="wifi-pop-pass">No password listed</div>';
-  const by = spot.by ? ` · by ${escapeHtml(spot.by)}` : '';
-  return `<div class="wifi-pop">
-    <div class="wifi-pop-top"><span class="wifi-pop-dot"></span><strong>${escapeHtml(spot.name)}</strong></div>
-    ${place}
-    ${note}
-    ${password}
-    <div class="map-pop-time">${spot.pending ? 'Waiting to upload' : `Added ${timeAgo(spot.ts)}`}${by}</div>
-  </div>`;
-}
-
 function HeatMap({
   points,
   me,
   loading = false,
   focusKey,
-  wifiSpots = [],
-  focusRequest = null,
-  onPlaceSelect,
-  onMapClick,
-  picking = false,
 }: {
   points: SnapshotPoint[];
   me: Coords | null;
   loading?: boolean;
   focusKey: number | null;
-  wifiSpots?: WifiSpot[];
-  focusRequest?: FocusRequest;
-  onPlaceSelect?: (anchor: PlaceAnchor | null) => void;
-  onMapClick?: (coords: Coords) => void;
-  picking?: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<LeafletMap | null>(null);
   const leafletRef = useRef<typeof import('leaflet') | null>(null);
   const searchMarkerRef = useRef<Marker | null>(null);
-  const clickRef = useRef(onMapClick);
   const redrawRef = useRef<() => void>(() => {});
   const pointsRef = useRef(points);
   const meRef = useRef<Coords | null>(me);
   const focusRef = useRef<number | null>(null);
   const focusKeyRef = useRef<number | null>(focusKey);
-  const wifiRef = useRef(wifiSpots);
   const hadPointsRef = useRef(false);
   const landRef = useRef<LandMask | null>(null);
   const [ownPos, setOwnPos] = useState<Coords | null>(null);
@@ -259,10 +221,6 @@ function HeatMap({
   const [searchMsg, setSearchMsg] = useState('');
   const [selected, setSelected] = useState<PlaceAnchor | null>(null);
   const [mapReady, setMapReady] = useState(false);
-
-  useEffect(() => {
-    clickRef.current = onMapClick;
-  }, [onMapClick]);
 
   // A pin marks the place found by the search box.
   useEffect(() => {
@@ -317,10 +275,6 @@ function HeatMap({
       leafletRef.current = L;
       setMapReady(true);
 
-      map.on('click', (event) => {
-        clickRef.current?.({ lat: event.latlng.lat, lng: event.latlng.lng });
-      });
-
       // Plain OpenStreetMap tiles: no account, no API key.
       L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
@@ -338,7 +292,6 @@ function HeatMap({
       }).addTo(map);
 
       const markerLayer: LayerGroup = L.layerGroup().addTo(map);
-      const wifiLayer: LayerGroup = L.layerGroup().addTo(map);
       let meMarker: Marker | null = null;
 
       const redraw = () => {
@@ -388,22 +341,6 @@ function HeatMap({
               .bindPopup(popupHtml(point), { closeButton: false, maxWidth: 240 })
               .addTo(markerLayer);
           }
-        }
-
-        wifiLayer.clearLayers();
-        for (const spot of wifiRef.current) {
-          if (!padded.contains([spot.lat, spot.lng])) continue;
-          L.marker([spot.lat, spot.lng], {
-            zIndexOffset: 500,
-            icon: L.divIcon({
-              className: 'wifi-marker',
-              html: '<span class="wifi-pin"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="12.2" r="1.7" fill="currentColor"/><path d="M5 9.2a4.4 4.4 0 0 1 6 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M2.6 6.6a7.8 7.8 0 0 1 10.8 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" opacity=".55"/></svg></span>',
-              iconSize: [24, 24],
-              iconAnchor: [12, 12],
-            }),
-          })
-            .bindPopup(wifiPopupHtml(spot), { closeButton: false, maxWidth: 240 })
-            .addTo(wifiLayer);
         }
 
         if (meMarker) {
@@ -481,18 +418,6 @@ function HeatMap({
     redrawRef.current();
   }, [points, myPos, focusKey]);
 
-  useEffect(() => {
-    wifiRef.current = wifiSpots;
-    redrawRef.current();
-  }, [wifiSpots]);
-
-  useEffect(() => {
-    if (!focusRequest) return;
-    const map = mapRef.current;
-    if (!map) return;
-    map.flyTo([focusRequest.lat, focusRequest.lng], Math.max(map.getZoom(), 14), { duration: 0.8 });
-  }, [focusRequest]);
-
   const goToMe = async () => {
     // Always ask the device for a fresh position: the device may have moved
     // since the last test, so the old point must not be reused.
@@ -555,7 +480,6 @@ function HeatMap({
     setQuery(place.label);
     const map = mapRef.current;
     if (map) map.flyTo([place.lat, place.lng], Math.max(map.getZoom(), 12), { duration: 0.9 });
-    onPlaceSelect?.(place);
   };
 
   const clearPlace = () => {
@@ -563,11 +487,10 @@ function HeatMap({
     setQuery('');
     setResults([]);
     setSearchMsg('');
-    onPlaceSelect?.(null);
   };
 
   return (
-    <div className={`map-shell ${picking ? 'is-picking' : ''}`}>
+    <div className="map-shell">
       <div ref={hostRef} className="map-host" />
 
       <div className="map-search-wrap">
@@ -586,7 +509,7 @@ function HeatMap({
         </form>
         {selected && (
           <div className="search-anchor">
-            <span>Wi-Fi near {selected.label}</span>
+            <span>Near {selected.label}</span>
             <button type="button" onClick={clearPlace} aria-label="Clear place">
               ×
             </button>

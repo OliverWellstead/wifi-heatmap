@@ -215,8 +215,7 @@ export default function ProPanel({
           ) : authConfigured ? (
             <>
               <p className="pro-status">
-                Sign in with a Google account to save your plan and start Pro. The same account
-                also lets you add free Wi-Fi spots.
+                Sign in with a Google account to save your plan and start Pro.
               </p>
               <div className="pro-actions">
                 <a className="google-btn" href="/api/auth/google/start?next=/%23pro">
