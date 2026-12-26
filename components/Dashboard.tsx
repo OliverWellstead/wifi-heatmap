@@ -1108,11 +1108,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                   : `Offline${pending.length > 0 ? ` · ${pending.length} waiting` : ''}`}
               </span>
             )}
-            <span className="live-pill mapped">
-              <span className="pulse-dot" />
-              {formatCount(snapshot.stats.tests)} mapped ·{' '}
-              all time
-            </span>
             <button type="button" className="nav-pro-btn" onClick={() => setProOpen(true)}>
               {pro?.active ? 'Pro' : 'Get Pro'}
             </button>
