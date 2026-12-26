@@ -129,30 +129,6 @@ function pointsSql(decimals: 2 | 1, range?: Range): { text: string; values: numb
   };
 }
 
-function d1PointsSql(decimals: 2 | 1, range?: Range): { text: string; values: number[] } {
-  const r = d1Range(range);
-  const wifiCase =
-    "case when coalesce(kind, 'test') = 'test' and coalesce(connection, '') not in ('mobile', 'none') then 1 else 0 end";
-  return {
-    text: `
-  select round(lat, ${decimals}) as lat, round(lng, ${decimals}) as lng,
-         coalesce(cast(round(avg(case when ${wifiCase} = 1 then quality end)) as integer), 0) as q,
-         coalesce(round(avg(case when ${wifiCase} = 1 then download_mbps end), 1), 0) as d,
-         coalesce(round(avg(case when ${wifiCase} = 1 then latency_ms end), 1), 0) as l,
-         count(*) as n,
-         max(created_at) as ts,
-         round(avg(coalesce(radius_km, 1)), 2) as r,
-         sum(${wifiCase}) as wt,
-         sum(case when kind = 'nosignal' then 1 else 0 end) as nn
-  from measurements
-  where lat is not null and lng is not null${r.clause}
-  group by 1, 2
-  order by n desc
-  limit ${MAX_POINTS}`,
-    values: r.values,
-  };
-}
-
 function statsSql(range?: Range): { text: string; values: number[] } {
   const r = pgRange(range);
   const wifi = "coalesce(kind, 'test') = 'test' and coalesce(connection, '') not in ('mobile', 'none')";
@@ -284,6 +260,14 @@ type D1DatabaseLike = {
 
 let d1SchemaReady = false;
 
+/** Short cache so polls reuse one snapshot instead of scanning D1 again. */
+const SNAPSHOT_TTL_MS = 25_000;
+let snapshotCache: { key: string; at: number; value: Snapshot } | null = null;
+
+function clearSnapshotCache(): void {
+  snapshotCache = null;
+}
+
 async function getD1(): Promise<D1DatabaseLike | null> {
   if (!isWorkersRuntime()) return null;
   try {
@@ -379,75 +363,53 @@ function d1Stmt(db: D1DatabaseLike, sql: string, values: unknown[]): D1Prepared 
 }
 
 async function d1Snapshot(db: D1DatabaseLike, range?: Range): Promise<Snapshot> {
+  const cacheKey = `${range?.from ?? ''}:${range?.to ?? ''}`;
+  if (snapshotCache && snapshotCache.key === cacheKey && Date.now() - snapshotCache.at < SNAPSHOT_TTL_MS) {
+    return snapshotCache.value;
+  }
+
   await ensureD1Schema(db);
 
   const started = Date.now();
   const coarseMode = started < coarseUntil;
   const r = d1Range(range);
-  const wifiCase =
-    "case when coalesce(kind, 'test') = 'test' and coalesce(connection, '') not in ('mobile', 'none') then 1 else 0 end";
-  const pointQuery = d1PointsSql(coarseMode ? 1 : 2, range);
-  const [pointsResult, statsResult, qualitiesResult, recentResult] = await Promise.all([
-    d1Stmt(db, pointQuery.text, pointQuery.values).all<Record<string, unknown>>(),
-    d1Stmt(
-      db,
-      `select count(*) as tests,
-              coalesce(round(avg(case when ${wifiCase} = 1 then download_mbps end), 1), 0) as avg_download,
-              coalesce(round(avg(case when ${wifiCase} = 1 then latency_ms end), 1), 0) as avg_latency
-       from measurements
-       where lat is not null and lng is not null${r.clause}`,
-      r.values,
-    ).all<Record<string, unknown>>(),
-    d1Stmt(
-      db,
-      `select quality as q from measurements
-       where lat is not null and lng is not null${r.clause} and ${wifiCase} = 1`,
-      r.values,
-    ).all<{ q: number }>(),
-    d1Stmt(
-      db,
-      `select cast(id as text) as id, created_at as ts, quality as q,
-              round(download_mbps, 1) as d, round(latency_ms, 1) as l,
-              (lat is not null) as mapped, coalesce(kind, 'test') as kind
-       from measurements
-       where true${r.clause}
-       order by created_at desc
-       limit 12`,
-      r.values,
-    ).all<Record<string, unknown>>(),
-  ]);
+  // One scan of the table; points, stats, median and recent are built here.
+  const result = await d1Stmt(
+    db,
+    `select cast(id as text) as id, created_at as ts, lat, lng,
+            download_mbps, latency_ms, quality, connection, radius_km, kind
+     from measurements
+     where true${r.clause}`,
+    r.values,
+  ).all<Record<string, unknown>>();
+  const rows: AggRow[] = result.results.map((row) => ({
+    id: String(row.id),
+    ts: Number(row.ts),
+    lat: row.lat == null ? null : Number(row.lat),
+    lng: row.lng == null ? null : Number(row.lng),
+    downloadMbps: Number(row.download_mbps),
+    latencyMs: Number(row.latency_ms),
+    quality: Number(row.quality),
+    connection: row.connection == null ? null : String(row.connection),
+    radiusKm: row.radius_km == null ? null : Number(row.radius_km),
+    kind: row.kind == null ? null : normalizeKind(row.kind),
+  }));
+
   const elapsed = Date.now() - started;
-
-  const statRow = statsResult.results[0];
-  const tests = Number(statRow?.tests ?? 0);
-  const qualities = qualitiesResult.results.map((row) => Number(row.q)).sort((a, b) => a - b);
-  let points = pointsResult.results.map(toPoint);
-
-  const dense = tests > DENSE_ROWS || elapsed > SLOW_MS;
-  if (!coarseMode && (dense || points.length >= MAX_POINTS)) {
-    // The fine grid is dense or slow. Average into wider cells for now and
-    // keep every raw row. Retry the fine grid after a short hold.
-    const coarseQuery = d1PointsSql(1, range);
-    const coarse = await d1Stmt(db, coarseQuery.text, coarseQuery.values).all<
-      Record<string, unknown>
-    >();
-    points = coarse.results.map(toPoint);
+  const mapped = rows.filter((row) => row.lat != null && row.lng != null);
+  let snapshot = aggregateRows(rows, coarseMode ? 1 : 2, 'd1');
+  const dense = mapped.length > DENSE_ROWS || elapsed > SLOW_MS;
+  if (!coarseMode && (dense || snapshot.points.length >= MAX_POINTS)) {
+    // The fine grid is dense or slow. Average into wider cells from the same
+    // rows and keep every raw row. Retry the fine grid after a short hold.
+    snapshot = aggregateRows(rows, 1, 'd1');
     coarseUntil = Date.now() + COARSE_HOLD_MS;
   } else if (coarseMode && dense) {
     coarseUntil = Date.now() + COARSE_HOLD_MS;
   }
 
-  return {
-    points,
-    recent: recentResult.results.map(toRecent),
-    stats: {
-      tests,
-      avgDownload: Number(statRow?.avg_download ?? 0),
-      avgLatency: Number(statRow?.avg_latency ?? 0),
-      medianQuality: median(qualities),
-    },
-    storage: 'd1',
-  };
+  snapshotCache = { key: cacheKey, at: Date.now(), value: snapshot };
+  return snapshot;
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,6 +482,7 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
           note,
         )
         .first<{ id: number | string }>();
+      clearSnapshotCache();
       return {
         id: String(row?.id ?? ts),
         ts,
@@ -545,6 +508,7 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
          returning id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts`,
         [ts, lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection, radiusKm, kind, note],
       );
+      clearSnapshotCache();
       return {
         id: rows[0].id,
         ts: Number(rows[0].ts),
@@ -577,6 +541,7 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
     note,
   });
   if (MEMORY.length > 5000) MEMORY.splice(0, MEMORY.length - 5000);
+  clearSnapshotCache();
 
   return { id, ts, downloadMbps, latencyMs, jitterMs, quality, lat, lng, k: kind };
 }
@@ -687,16 +652,32 @@ function inRange(ts: number, range?: Range): boolean {
   return true;
 }
 
-function memorySnapshot(range?: Range): Snapshot {
-  const rows = MEMORY.filter((row) => inRange(row.ts, range));
+type AggRow = {
+  id: string | number;
+  ts: number;
+  lat: number | null;
+  lng: number | null;
+  downloadMbps: number;
+  latencyMs: number;
+  quality: number;
+  connection: string | null;
+  radiusKm: number | null;
+  kind: MeasurementKind | null;
+};
 
+/** Builds the map points, stats, median and recent list from raw rows. */
+function aggregateRows(
+  rows: AggRow[],
+  decimals: 2 | 1,
+  storage: Snapshot['storage'],
+): Snapshot {
   const cells = new Map<string, Cell>();
 
   for (const row of rows) {
     if (row.lat == null || row.lng == null) continue;
 
-    const lat = roundTo(row.lat, 2);
-    const lng = roundTo(row.lng, 2);
+    const lat = roundTo(row.lat, decimals);
+    const lng = roundTo(row.lng, decimals);
     const key = `${lat},${lng}`;
     const cell = cells.get(key) ?? {
       lat,
@@ -755,7 +736,8 @@ function memorySnapshot(range?: Range): Snapshot {
         k,
       };
     })
-    .sort((a, b) => b.n - a.n);
+    .sort((a, b) => b.n - a.n)
+    .slice(0, MAX_POINTS);
 
   const mappedRows = rows.filter((row) => row.lat != null && row.lng != null);
   const wifiRows = mappedRows.filter((row) =>
@@ -773,8 +755,16 @@ function memorySnapshot(range?: Range): Snapshot {
     points,
     recent,
     stats,
-    storage: 'memory',
+    storage,
   };
+}
+
+function memorySnapshot(range?: Range): Snapshot {
+  return aggregateRows(
+    MEMORY.filter((row) => inRange(row.ts, range)),
+    2,
+    'memory',
+  );
 }
 
 /** Raw rows for the trip export (CSV, GeoJSON, GPX). */

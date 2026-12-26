@@ -182,16 +182,12 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     loadRef.current = () => loadSnapshot();
   }, [loadSnapshot]);
 
-  useEffect(() => {
-    if (!hydrated) return;
-    void loadRef.current();
-  }, [hydrated]);
-
+  /* The page starts with a fresh snapshot from the server, so the first poll is enough. */
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState === 'visible') void loadRef.current();
     };
-    const poll = window.setInterval(refresh, 30_000);
+    const poll = window.setInterval(refresh, 60_000);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       window.clearInterval(poll);
