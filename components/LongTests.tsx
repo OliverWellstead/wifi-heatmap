@@ -8,8 +8,11 @@ import {
   measureStabilityRun,
 } from '@/lib/measure';
 import { computeQuality, gradeOf, roundTo, type Metrics } from '@/lib/quality';
+import type { LiveTestKey } from './LiveGraphs';
 
-type TestKey = 'speed' | 'latency' | 'stability';
+type TestKey = LiveTestKey;
+
+const KEYS: TestKey[] = ['speed', 'latency', 'stability'];
 
 type SpeedDone = {
   downloadMbps: number;
@@ -36,6 +39,9 @@ type StabilityDone = {
   quality: number;
 };
 
+type KeyNumbers = Record<TestKey, number>;
+type KeyText = Record<TestKey, string>;
+
 const SPEED_DURATION_MS = 8_000;
 const LATENCY_SAMPLES = 20;
 const LATENCY_GAP_MS = 400;
@@ -50,52 +56,91 @@ function msText(value: number): string {
   return value >= 100 ? String(Math.round(value)) : value.toFixed(1);
 }
 
+const NO_PROGRESS: KeyNumbers = { speed: 0, latency: 0, stability: 0 };
+const NO_LIVE_TEXT: KeyText = { speed: '', latency: '', stability: '' };
+
 /**
  * Longer speed, latency and stability tests. Each test keeps its result on the page;
  * only the run average is sent to the map, and only when location is on.
+ * Tests can run on their own or all at the same time from "Run tests now".
  */
 export default function LongTests({
   disabled,
+  runAllSignal,
   initialMetrics,
   onBusyChange,
+  onActiveChange,
   onPlot,
+  onGraphStart,
+  onGraphSample,
 }: {
   disabled: boolean;
+  /** Bump this number to start speed, latency and stability together. */
+  runAllSignal: number;
   initialMetrics: Metrics | null;
   onBusyChange: (busy: boolean) => void;
+  onActiveChange: (active: TestKey[]) => void;
   onPlot: (metrics: Metrics, label: string) => Promise<{ mapped: boolean; message: string }>;
+  onGraphStart: (key: TestKey) => void;
+  onGraphSample: (key: TestKey, value: number) => void;
 }) {
-  const [active, setActive] = useState<TestKey | null>(null);
-  const [progress, setProgress] = useState(0);
-  const [liveText, setLiveText] = useState('');
+  const [active, setActive] = useState<TestKey[]>([]);
+  const [progress, setProgress] = useState<KeyNumbers>(NO_PROGRESS);
+  const [liveText, setLiveText] = useState<KeyText>(NO_LIVE_TEXT);
   const [speed, setSpeed] = useState<SpeedDone | null>(null);
   const [latency, setLatency] = useState<LatencyDone | null>(null);
   const [stability, setStability] = useState<StabilityDone | null>(null);
   const [notes, setNotes] = useState<Partial<Record<TestKey, string>>>({});
 
-  const busyRef = useRef(false);
+  const runningRef = useRef<Record<TestKey, boolean>>({
+    speed: false,
+    latency: false,
+    stability: false,
+  });
+  const disabledRef = useRef(disabled);
+  const runAllSeenRef = useRef(runAllSignal);
   const lastMetricsRef = useRef<Metrics | null>(initialMetrics);
+
+  useEffect(() => {
+    disabledRef.current = disabled;
+  }, [disabled]);
 
   useEffect(() => {
     if (!lastMetricsRef.current && initialMetrics) lastMetricsRef.current = initialMetrics;
   }, [initialMetrics]);
 
-  const setNote = (key: TestKey, message: string) =>
+  const syncActive = useCallback(() => {
+    const next = KEYS.filter((key) => runningRef.current[key]);
+    setActive(next);
+    onActiveChange(next);
+    onBusyChange(next.length > 0);
+  }, [onActiveChange, onBusyChange]);
+
+  const setProgressFor = useCallback((key: TestKey, value: number) => {
+    setProgress((current) => ({ ...current, [key]: value }));
+  }, []);
+
+  const setLiveFor = useCallback((key: TestKey, value: string) => {
+    setLiveText((current) => ({ ...current, [key]: value }));
+  }, []);
+
+  const setNote = useCallback((key: TestKey, message: string) => {
     setNotes((current) => ({ ...current, [key]: message }));
+  }, []);
 
   const run = useCallback(
     async (key: TestKey) => {
-      if (busyRef.current) return;
-      busyRef.current = true;
-      setActive(key);
-      setProgress(0);
-      setLiveText('');
+      if (runningRef.current[key] || disabledRef.current) return;
+      runningRef.current[key] = true;
+      syncActive();
+      setProgressFor(key, 0);
+      setLiveFor(key, '');
       setNote(key, '');
-      onBusyChange(true);
+      onGraphStart(key);
 
       try {
         if (key === 'speed') {
-          setLiveText('Checking latency first…');
+          setLiveFor('speed', 'Checking latency first…');
           let latencyMs = 5000;
           let jitterMs = 1500;
           try {
@@ -105,27 +150,34 @@ export default function LongTests({
           } catch {
             /* the download still counts; leave the weak-link defaults */
           }
-          setLiveText('Streaming test data for 8 s…');
+          setLiveFor('speed', 'Streaming test data for 8 s…');
+          let lastSampleAt = 0;
           const downloadMbps = await measureSpeedRun(
             (sample) => {
-              setProgress(sample.fraction);
-              setLiveText(`Streaming test data for 8 s · ${roundTo(sample.mbps, 1)} Mbps`);
+              setProgressFor('speed', sample.fraction);
+              setLiveFor('speed', `Streaming test data for 8 s · ${roundTo(sample.mbps, 1)} Mbps`);
+              const now = performance.now();
+              if (now - lastSampleAt >= 100 || sample.fraction >= 1) {
+                lastSampleAt = now;
+                onGraphSample('speed', sample.mbps);
+              }
             },
             { durationMs: SPEED_DURATION_MS },
           );
           const metrics = { downloadMbps, latencyMs, jitterMs };
           lastMetricsRef.current = metrics;
           setSpeed({ ...metrics, quality: computeQuality(metrics) });
-          setProgress(1);
-          setLiveText('Saving the average…');
+          setProgressFor('speed', 1);
+          setLiveFor('speed', 'Saving the average…');
           const plotted = await onPlot(metrics, 'Speed test average');
           setNote('speed', plotted.message);
         } else if (key === 'latency') {
-          setLiveText('Sending latency probes for about 10 s…');
+          setLiveFor('latency', 'Sending latency probes for about 10 s…');
           const result = await measureLatencyRun(
-            (done, total) => {
-              setProgress(done / total);
-              setLiveText(`Sending latency probes · ${done}/${total}`);
+            (done, total, sampleMs) => {
+              setProgressFor('latency', done / total);
+              setLiveFor('latency', `Sending latency probes · ${done}/${total}`);
+              if (sampleMs != null) onGraphSample('latency', sampleMs);
             },
             { samples: LATENCY_SAMPLES, gapMs: LATENCY_GAP_MS },
           );
@@ -136,15 +188,23 @@ export default function LongTests({
             min: result.min,
             max: result.max,
           });
-          setProgress(1);
-          const base = lastMetricsRef.current;
+          setProgressFor('latency', 1);
+          let base = lastMetricsRef.current;
+          if (!base && runningRef.current.speed) {
+            // The speed test started with this one; wait for its average to plot with.
+            setLiveFor('latency', 'Waiting for the speed test to finish…');
+            while (runningRef.current.speed && !lastMetricsRef.current) {
+              await new Promise((resolve) => window.setTimeout(resolve, 150));
+            }
+            base = lastMetricsRef.current;
+          }
           if (!base) {
             setNote(
               'latency',
               'Kept here only. Run a speed test first so latency can be plotted with a download speed.',
             );
           } else {
-            setLiveText('Saving the average…');
+            setLiveFor('latency', 'Saving the average…');
             const plotted = await onPlot(
               { downloadMbps: base.downloadMbps, latencyMs: result.latency, jitterMs: result.jitter },
               'Latency test average',
@@ -152,15 +212,16 @@ export default function LongTests({
             setNote('latency', plotted.message);
           }
         } else {
-          setLiveText('Testing the link for 20 s…');
+          setLiveFor('stability', 'Testing the link for 20 s…');
           const result = await measureStabilityRun(
             (sample) => {
-              setProgress(sample.fraction);
+              setProgressFor('stability', sample.fraction);
               const parts: string[] = [];
               if (sample.mbps != null) parts.push(`${roundTo(sample.mbps, 1)} Mbps`);
               if (sample.latencyMs != null) parts.push(`${Math.round(sample.latencyMs)} ms`);
               if (sample.stability != null) parts.push(`stability ${sample.stability}%`);
-              if (parts.length > 0) setLiveText(`Testing the link for 20 s · ${parts.join(' · ')}`);
+              if (parts.length > 0) setLiveFor('stability', `Testing the link for 20 s · ${parts.join(' · ')}`);
+              if (sample.stability != null) onGraphSample('stability', sample.stability);
             },
             { steps: STABILITY_STEPS, stepMs: STABILITY_STEP_MS },
           );
@@ -171,24 +232,41 @@ export default function LongTests({
           };
           lastMetricsRef.current = metrics;
           setStability({ ...result, quality: computeQuality(metrics) });
-          setProgress(1);
-          setLiveText('Saving the average…');
+          setProgressFor('stability', 1);
+          setLiveFor('stability', 'Saving the average…');
           const plotted = await onPlot(metrics, 'Stability test average');
           setNote('stability', plotted.message);
         }
       } catch (failure) {
         setNote(key, failure instanceof Error ? failure.message : 'The test could not finish.');
       } finally {
-        busyRef.current = false;
-        setActive(null);
-        setLiveText('');
-        onBusyChange(false);
+        runningRef.current[key] = false;
+        setProgressFor(key, 0);
+        setLiveFor(key, '');
+        syncActive();
       }
     },
-    [onBusyChange, onPlot],
+    [
+      onGraphSample,
+      onGraphStart,
+      onPlot,
+      setLiveFor,
+      setNote,
+      setProgressFor,
+      syncActive,
+    ],
   );
 
-  const locked = disabled || active !== null;
+  useEffect(() => {
+    if (runAllSignal === runAllSeenRef.current) return;
+    runAllSeenRef.current = runAllSignal;
+    if (disabledRef.current) return;
+    void Promise.all(KEYS.map((key) => run(key)));
+  }, [runAllSignal, run]);
+
+  const speedRunning = active.includes('speed');
+  const latencyRunning = active.includes('latency');
+  const stabilityRunning = active.includes('stability');
   const speedGrade = speed ? gradeOf(speed.quality) : null;
   const stabilityGrade = stability ? gradeOf(stability.quality) : null;
   const missedSteps = stability ? Math.round(stability.loss * stability.steps) : 0;
@@ -201,7 +279,7 @@ export default function LongTests({
           <p className="panel-sub">
             Longer runs for a proper reading. Each test keeps its result here and adds only the
             average to the map. Location is not needed to run a test; it is only needed to plot
-            the average.
+            the average. Run tests now in the This device card starts all three at the same time.
           </p>
         </div>
       </header>
@@ -217,14 +295,14 @@ export default function LongTests({
               type="button"
               className="map-btn accent"
               onClick={() => void run('speed')}
-              disabled={locked}
+              disabled={disabled || speedRunning}
             >
-              {active === 'speed' ? 'Running…' : 'Run speed test'}
+              {speedRunning ? 'Running…' : 'Run speed test'}
             </button>
           </header>
-          {active === 'speed' && (
+          {speedRunning && (
             <div className="long-progress" data-active="true">
-              <i style={{ width: `${Math.round(progress * 100)}%` }} />
+              <i style={{ width: `${Math.round(progress.speed * 100)}%` }} />
             </div>
           )}
           {speed ? (
@@ -241,9 +319,9 @@ export default function LongTests({
           ) : (
             <p className="long-empty">Not run yet.</p>
           )}
-          {active === 'speed' && liveText && (
+          {speedRunning && liveText.speed && (
             <p className="long-live" aria-live="polite">
-              {liveText}
+              {liveText.speed}
             </p>
           )}
           {notes.speed && <p className="notice trip-notice long-note">{notes.speed}</p>}
@@ -259,14 +337,14 @@ export default function LongTests({
               type="button"
               className="map-btn accent"
               onClick={() => void run('latency')}
-              disabled={locked}
+              disabled={disabled || latencyRunning}
             >
-              {active === 'latency' ? 'Running…' : 'Run latency test'}
+              {latencyRunning ? 'Running…' : 'Run latency test'}
             </button>
           </header>
-          {active === 'latency' && (
+          {latencyRunning && (
             <div className="long-progress" data-active="true">
-              <i style={{ width: `${Math.round(progress * 100)}%` }} />
+              <i style={{ width: `${Math.round(progress.latency * 100)}%` }} />
             </div>
           )}
           {latency ? (
@@ -284,9 +362,9 @@ export default function LongTests({
           ) : (
             <p className="long-empty">Not run yet.</p>
           )}
-          {active === 'latency' && liveText && (
+          {latencyRunning && liveText.latency && (
             <p className="long-live" aria-live="polite">
-              {liveText}
+              {liveText.latency}
             </p>
           )}
           {notes.latency && <p className="notice trip-notice long-note">{notes.latency}</p>}
@@ -302,14 +380,14 @@ export default function LongTests({
               type="button"
               className="map-btn accent"
               onClick={() => void run('stability')}
-              disabled={locked}
+              disabled={disabled || stabilityRunning}
             >
-              {active === 'stability' ? 'Running…' : 'Run stability test'}
+              {stabilityRunning ? 'Running…' : 'Run stability test'}
             </button>
           </header>
-          {active === 'stability' && (
+          {stabilityRunning && (
             <div className="long-progress" data-active="true">
-              <i style={{ width: `${Math.round(progress * 100)}%` }} />
+              <i style={{ width: `${Math.round(progress.stability * 100)}%` }} />
             </div>
           )}
           {stability ? (
@@ -328,9 +406,9 @@ export default function LongTests({
           ) : (
             <p className="long-empty">Not run yet.</p>
           )}
-          {active === 'stability' && liveText && (
+          {stabilityRunning && liveText.stability && (
             <p className="long-live" aria-live="polite">
-              {liveText}
+              {liveText.stability}
             </p>
           )}
           {notes.stability && <p className="notice trip-notice long-note">{notes.stability}</p>}

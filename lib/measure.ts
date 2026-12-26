@@ -357,7 +357,7 @@ export type LatencyRun = {
 
 /** Long latency test: many probes spread over about 10 s. */
 export async function measureLatencyRun(
-  onProgress: (done: number, total: number) => void,
+  onProgress: (done: number, total: number, sampleMs?: number | null) => void,
   options: { samples?: number; gapMs?: number; probeTimeoutMs?: number; totalTimeoutMs?: number } = {},
 ): Promise<LatencyRun> {
   const samples = options.samples ?? 20;
@@ -374,18 +374,22 @@ export async function measureLatencyRun(
     const started = performance.now();
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), probeTimeoutMs);
+    let sampleMs: number | null = null;
     try {
       const response = await fetch(`/api/ping?t=${Math.random().toString(36).slice(2)}`, {
         cache: 'no-store',
         signal: controller.signal,
       });
-      if (response.ok) roundTrips.push(performance.now() - started);
+      if (response.ok) {
+        sampleMs = performance.now() - started;
+        roundTrips.push(sampleMs);
+      }
     } catch {
       /* count as a missed probe */
     } finally {
       window.clearTimeout(timer);
     }
-    onProgress(index + 1, samples);
+    onProgress(index + 1, samples, sampleMs);
     if (index < samples - 1) await sleep(gapMs);
   }
 

@@ -5,6 +5,7 @@ import AccountMenu from './AccountMenu';
 import AdSlot from './AdSlot';
 import Gauge from './Gauge';
 import HeatMap from './HeatMap';
+import LiveGraphs, { type LiveSeries, type LiveTestKey } from './LiveGraphs';
 import LongTests from './LongTests';
 import ProPanel from './ProPanel';
 import Sparkline from './Sparkline';
@@ -108,6 +109,13 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [running, setRunning] = useState(false);
   const [longBusy, setLongBusy] = useState(false);
   const [notPlotted, setNotPlotted] = useState(false);
+  const [runAllSignal, setRunAllSignal] = useState(0);
+  const [activeLong, setActiveLong] = useState<LiveTestKey[]>([]);
+  const [liveSeries, setLiveSeries] = useState<LiveSeries>(() => ({
+    speed: [],
+    latency: [],
+    stability: [],
+  }));
 
   const [auto, setAuto] = useState(true);
   const [intervalSec, setIntervalSec] = useState(60);
@@ -890,6 +898,27 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
     setLongBusy(busy);
   }, []);
 
+  /** Starts the speed, latency and stability tests at the same time. */
+  const startAllLongTests = useCallback(() => {
+    if (runningRef.current || longBusyRef.current) return;
+    handleLongBusy(true);
+    setRunAllSignal((value) => value + 1);
+  }, [handleLongBusy]);
+
+  /** Clears one live graph when its test starts again. */
+  const startLiveSeries = useCallback((key: LiveTestKey) => {
+    setLiveSeries((current) => ({ ...current, [key]: [] }));
+  }, []);
+
+  /** Adds one live sample from a running normal test to its graph. */
+  const addLiveSample = useCallback((key: LiveTestKey, value: number) => {
+    if (!Number.isFinite(value)) return;
+    setLiveSeries((current) => ({
+      ...current,
+      [key]: [...current[key], value].slice(-120),
+    }));
+  }, []);
+
   /** Sends one result, or keeps it in the offline queue when the upload fails. */
   const publishResult = useCallback(
     async (payload: QueuedResult): Promise<{ shared: boolean; message: string }> => {
@@ -983,11 +1012,16 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const grade = qualityValue == null ? null : gradeOf(qualityValue);
 
   const pendingResults = pending.filter((item): item is ResultItem => item.type === 'result');
-  const pendingPoints = pendingResults
-    .map((item) => pendingResultToPoint(item.payload))
-    .filter((point): point is SnapshotPoint => point != null);
-  const mapPoints = [...snapshot.points, ...pendingPoints];
   const waitingResults = pendingResults.length;
+  // Keep the same array while only live test samples change, so the map does not redraw.
+  const mapPoints = useMemo(() => {
+    const pendingPoints = pending
+      .filter((item): item is ResultItem => item.type === 'result')
+      .map((item) => pendingResultToPoint(item.payload))
+      .filter((point): point is SnapshotPoint => point != null);
+    return [...snapshot.points, ...pendingPoints];
+  }, [pending, snapshot.points]);
+  const pendingPointsCount = mapPoints.length - snapshot.points.length;
 
   const phaseText = useMemo(() => {
     void clock;
@@ -1120,9 +1154,10 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               points={mapPoints}
               me={share ? me : null}
               loading={loading}
-              focusKey={snapshot.stats.tests + pendingPoints.length}
+              focusKey={snapshot.stats.tests + pendingPointsCount}
             />
 
+            <LiveGraphs series={liveSeries} active={activeLong} />
           </section>
 
           <aside className="panel control">
@@ -1167,19 +1202,19 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             <button
               type="button"
               className="btn primary"
-              onClick={() => void runTest()}
+              onClick={startAllLongTests}
               disabled={running || longBusy}
             >
-              {running ? (
+              {longBusy ? (
                 <>
-                  <span className="spinner" /> Running test…
+                  <span className="spinner" /> Running tests…
                 </>
               ) : (
                 <>
                   <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
                     <path d="M4 2.4v11.2l9-5.6-9-5.6Z" fill="currentColor" />
                   </svg>
-                  Run test now
+                  Run tests now
                 </>
               )}
             </button>
@@ -1332,6 +1367,10 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
 
         <LongTests
           disabled={running}
+          runAllSignal={runAllSignal}
+          onActiveChange={setActiveLong}
+          onGraphStart={startLiveSeries}
+          onGraphSample={addLiveSample}
           initialMetrics={
             last && (!last.k || last.k === 'test')
               ? {

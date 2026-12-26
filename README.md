@@ -28,9 +28,14 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Weak links still count**: slow probes are skipped, a timed-out download keeps the bytes that
   arrived, and a test with a usable reply is stored with its low score. Location lookup
   runs alongside the test and falls back to a cached or last shared position.
-- **Normal tests below the map**: three longer runs (8 s download speed, 20-probe latency over
-  about 10 s, and a 20 s stability test that checks speed and latency every second) show detail on
-  the page. Each test plots only its average as one point on the map.
+- **Normal tests and live graphs**: the **Run tests now** button in the **This device** card
+  starts all three longer tests at the same time: an 8 s download speed test with latency probes,
+  20 latency probes over about 10 s, and a 20 s stability test that checks speed and latency every
+  second. Each test shows detail on the page and plots only its average as one point on the map.
+  Below the map, three live graphs draw the speed, latency and stability samples while the tests
+  run, and keep the last run. The buttons in the Normal tests panel below the map can still start
+  one test on its own. Running all three together shares the link, so read the numbers as a rough
+  guide.
 - **Location is optional for tests**: basic and normal tests run with location off or blocked.
   A result is added to the map only when location sharing is on and a position is found.
 - **SIGNAL Pro**: a $2/month subscription (AUD, via Stripe Checkout) that removes ads and
