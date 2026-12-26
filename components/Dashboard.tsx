@@ -132,6 +132,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
   const [authConfigured, setAuthConfigured] = useState(false);
   const [authNote, setAuthNote] = useState('');
   const [pro, setPro] = useState<ProInfo | null>(null);
+  const [proOpen, setProOpen] = useState(false);
 
   /* Offline queue and notes for the manual dead-zone marks. */
   const [online, setOnline] = useState(true);
@@ -251,6 +252,19 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
         '',
         rest ? `${window.location.pathname}?${rest}` : window.location.pathname,
       );
+    }
+  }, []);
+
+  /* Opens the Pro dialog again after checkout, billing or sign-in returns. */
+  useEffect(() => {
+    const state = new URLSearchParams(window.location.search).get('pro');
+    if (
+      state === 'success' ||
+      state === 'cancelled' ||
+      state === 'portal' ||
+      window.location.hash === '#pro'
+    ) {
+      setProOpen(true);
     }
   }, []);
 
@@ -1094,12 +1108,20 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                   : `Offline${pending.length > 0 ? ` · ${pending.length} waiting` : ''}`}
               </span>
             )}
-            <span className="live-pill">
+            <span className="live-pill mapped">
               <span className="pulse-dot" />
               {formatCount(snapshot.stats.tests)} mapped ·{' '}
               all time
             </span>
-            <AccountMenu user={user} pro={pro} onSignOut={() => void signOut()} />
+            <button type="button" className="nav-pro-btn" onClick={() => setProOpen(true)}>
+              {pro?.active ? 'Pro' : 'Get Pro'}
+            </button>
+            <AccountMenu
+              user={user}
+              pro={pro}
+              onSignOut={() => void signOut()}
+              onOpenPro={() => setProOpen(true)}
+            />
           </div>
         </div>
       </header>
@@ -1363,7 +1385,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           </aside>
         </div>
 
-        <AdSlot pro={Boolean(pro?.active)} />
+        <AdSlot pro={Boolean(pro?.active)} onOpenPro={() => setProOpen(true)} />
 
         <LongTests
           disabled={running}
@@ -1384,12 +1406,15 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
           onPlot={plotLongMetrics}
         />
 
-        <ProPanel
-          user={user}
-          authConfigured={authConfigured}
-          pro={pro}
-          onRefresh={loadAccount}
-        />
+        {proOpen && (
+          <ProPanel
+            user={user}
+            authConfigured={authConfigured}
+            pro={pro}
+            onRefresh={loadAccount}
+            onClose={() => setProOpen(false)}
+          />
+        )}
 
         <footer className="footer">
           <div className="footer-left">

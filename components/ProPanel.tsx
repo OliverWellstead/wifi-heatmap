@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { API_DAILY_LIMIT, proPriceLabel } from '@/lib/pro';
 import { AccountAvatar, GoogleGlyph } from './AccountMenu';
 import type { AuthUser, ProInfo } from '@/lib/types';
@@ -23,15 +23,28 @@ export default function ProPanel({
   authConfigured,
   pro,
   onRefresh,
+  onClose,
 }: {
   user: AuthUser | null;
   authConfigured: boolean;
   pro: ProInfo | null;
   onRefresh: () => Promise<void>;
+  onClose: () => void;
 }) {
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
   const [newKey, setNewKey] = useState('');
+  const dialogRef = useRef<HTMLElement>(null);
+
+  /* The dialog takes focus when it opens and closes on Escape. */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    dialogRef.current?.focus();
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   useEffect(() => {
     const state = new URLSearchParams(window.location.search).get('pro');
@@ -143,21 +156,53 @@ export default function ProPanel({
   const key = pro?.apiKey ?? null;
 
   return (
-    <section className="panel pro-panel" id="pro">
-      <header className="panel-head">
-        <div className="panel-title">
-          <h2>SIGNAL Pro</h2>
-          <p className="panel-sub">
-            {proPriceLabel()} per month · no ads · API access
-          </p>
-        </div>
-        <span className={`chip ${active ? 'ok' : 'amber'}`}>
-          {active ? 'pro active' : user ? 'free plan' : 'not signed in'}
-        </span>
-      </header>
+    <div
+      className="pro-overlay"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section
+        className="panel pro-panel"
+        id="pro"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="pro-title"
+        tabIndex={-1}
+        ref={dialogRef}
+      >
+        <header className="panel-head">
+          <div className="panel-title">
+            <h2 id="pro-title">SIGNAL Pro</h2>
+            <p className="panel-sub">
+              {proPriceLabel()} per month · no ads · API access
+            </p>
+          </div>
+          <div className="pro-head-side">
+            <span className={`chip ${active ? 'ok' : 'amber'}`}>
+              {active ? 'pro active' : user ? 'free plan' : 'not signed in'}
+            </span>
+            <button
+              type="button"
+              className="pro-close"
+              onClick={onClose}
+              aria-label="Close SIGNAL Pro"
+            >
+              <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+                <path
+                  d="M2.5 2.5l7 7m0-7l-7 7"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </header>
 
       <div className="pro-grid">
-        <div className="long-card pro-plan">
+        <div className="pro-card pro-plan">
           <h3>What you get</h3>
           <ul className="pro-benefits">
             <li>No ads on the page.</li>
@@ -209,7 +254,7 @@ export default function ProPanel({
                 </button>
               </div>
               {!billingReady && (
-                <p className="long-sub">Billing is not set up yet. Add the Stripe keys to turn it on.</p>
+                <p className="pro-sub">Billing is not set up yet. Add the Stripe keys to turn it on.</p>
               )}
             </>
           ) : authConfigured ? (
@@ -225,13 +270,13 @@ export default function ProPanel({
               </div>
             </>
           ) : (
-            <p className="long-sub">Sign-in is not set up yet, so Pro cannot start.</p>
+            <p className="pro-sub">Sign-in is not set up yet, so Pro cannot start.</p>
           )}
         </div>
 
-        <div className="long-card pro-api">
+        <div className="pro-card pro-api">
           <h3>API access</h3>
-          <p className="long-sub">
+          <p className="pro-sub">
             Endpoint: <code>GET /api/v1/results</code>
             <br />
             Header: <code>Authorization: Bearer &lt;key&gt;</code>
@@ -240,7 +285,7 @@ export default function ProPanel({
           </p>
 
           {!active ? (
-            <p className="long-empty">API keys are for Pro members.</p>
+            <p className="pro-empty">API keys are for Pro members.</p>
           ) : (
             <>
               {newKey && (
@@ -254,12 +299,12 @@ export default function ProPanel({
                 </>
               )}
               {key ? (
-                <p className="long-sub">
+                <p className="pro-sub">
                   Active key: <code>{key.prefix}…</code> · {key.usedToday}/{key.dailyLimit}{' '}
                   requests today.
                 </p>
               ) : (
-                <p className="long-empty">No API key yet.</p>
+                <p className="pro-empty">No API key yet.</p>
               )}
               <div className="pro-actions">
                 <button
@@ -286,7 +331,8 @@ export default function ProPanel({
         </div>
       </div>
 
-      {note && <p className="notice trip-notice pro-note">{note}</p>}
-    </section>
+        {note && <p className="notice trip-notice pro-note">{note}</p>}
+      </section>
+    </div>
   );
 }

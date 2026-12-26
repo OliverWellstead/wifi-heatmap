@@ -1362,21 +1362,57 @@ body::before {
 }
 
 /* ------------------------------------------------------------------ */
-/* Longer speed, latency and stability tests                           */
+/* Pro subscription and ad slot                                        */
 /* ------------------------------------------------------------------ */
 
-.long-panel {
-  margin-top: 20px;
+.pro-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 64px 16px 32px;
+  overflow-y: auto;
+  background: rgba(11, 19, 32, 0.42);
+  backdrop-filter: blur(2px);
 }
 
-.long-grid {
+.pro-panel {
+  width: min(680px, 100%);
+  margin: 0;
+  box-shadow: 0 30px 70px -30px rgba(11, 19, 32, 0.6);
+}
+
+.pro-panel:focus {
+  outline: none;
+}
+
+.pro-head-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pro-close {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  padding: 0 22px 20px;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--card);
+  color: var(--muted);
+  cursor: pointer;
 }
 
-.long-card {
+.pro-close:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.pro-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1387,123 +1423,37 @@ body::before {
   background: var(--paper-2);
 }
 
-.long-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.long-head h3 {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 650;
-}
-
-.long-sub {
+.pro-sub {
   margin: 4px 0 0;
   font-size: 10.5px;
   line-height: 1.4;
   color: var(--dim);
 }
 
-.long-head .map-btn {
-  flex: none;
+.pro-empty {
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--dim);
 }
 
-.long-head .map-btn:disabled,
-.long-head .map-btn:disabled:hover {
-  opacity: 0.5;
-  cursor: default;
-  border-color: var(--line);
-  background: rgba(255, 253, 249, 0.94);
-}
-
-.long-progress {
-  height: 4px;
+.nav-pro-btn {
+  padding: 4px 9px;
+  border: 1px solid rgba(10, 124, 95, 0.35);
   border-radius: 999px;
-  background: rgba(16, 21, 27, 0.08);
-  overflow: hidden;
-}
-
-.long-progress i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-  transition: width 0.25s ease;
-}
-
-.long-result {
-  min-width: 0;
-}
-
-.long-metric {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.long-value {
-  font-family: var(--mono);
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--ink);
-}
-
-.long-unit {
+  background: var(--accent-soft);
+  color: var(--accent);
   font-family: var(--mono);
   font-size: 9px;
-  letter-spacing: 0.05em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--dim);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.18s ease;
 }
 
-.long-detail {
-  margin: 4px 0 0;
-  font-size: 10.5px;
-  line-height: 1.45;
-  color: var(--muted);
-}
-
-.long-empty {
-  margin: 0;
-  font-size: 10.5px;
-  color: var(--dim);
-}
-
-.long-live {
-  margin: 0;
-  font-family: var(--mono);
-  font-size: 9.5px;
-  line-height: 1.45;
-  color: var(--accent);
-}
-
-.long-note {
-  margin: 0;
-}
-
-@media (max-width: 1080px) {
-  .long-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 640px) {
-  .long-grid {
-    padding: 0 16px 16px;
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Pro subscription and ad slot                                        */
-/* ------------------------------------------------------------------ */
-
-.pro-panel {
-  margin-top: 20px;
+.nav-pro-btn:hover {
+  border-color: var(--accent);
 }
 
 .pro-grid {
@@ -1608,6 +1558,27 @@ body::before {
 
   .pro-note {
     margin: 0 16px 14px;
+  }
+
+  .pro-overlay {
+    padding: 24px 10px;
+  }
+}
+
+/* On narrow phones the top bar drops the mapped count to fit Get Pro and sign-in. */
+@media (max-width: 560px) {
+  .live-pill.mapped {
+    display: none;
+  }
+}
+
+@media (max-width: 380px) {
+  .topbar-inner {
+    padding: 0 10px;
+  }
+
+  .topbar-right {
+    gap: 6px;
   }
 }
 
@@ -2213,7 +2184,6 @@ body::before {
   background: var(--accent-soft);
 }
 
-.long-card,
 .trip-box {
   border-radius: 14px;
 }
@@ -2262,10 +2232,6 @@ body::before {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.pro-panel .long-card {
-  background: var(--paper-2);
 }
 
 .pro-btn {

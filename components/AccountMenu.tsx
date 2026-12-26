@@ -61,10 +61,12 @@ export default function AccountMenu({
   user,
   pro,
   onSignOut,
+  onOpenPro,
 }: {
   user: AuthUser | null;
   pro: ProInfo | null;
   onSignOut: () => void;
+  onOpenPro: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -129,16 +131,32 @@ export default function AccountMenu({
             </span>
           </div>
           {!active && (
-            <a className="account-item" role="menuitem" href="#pro" onClick={() => setOpen(false)}>
+            <button
+              type="button"
+              className="account-item"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenPro();
+              }}
+            >
               Go Pro
               <span className="account-item-hint">$2/month</span>
-            </a>
+            </button>
           )}
           {active && (
-            <a className="account-item" role="menuitem" href="#pro" onClick={() => setOpen(false)}>
+            <button
+              type="button"
+              className="account-item"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenPro();
+              }}
+            >
               Manage Pro
               <span className="account-item-hint">API &amp; billing</span>
-            </a>
+            </button>
           )}
           <button
             type="button"

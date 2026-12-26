@@ -31,15 +31,14 @@ jitter — then contributes the result to a shared Wi-Fi quality heatmap that ev
 - **Normal tests and live graphs**: the **Run tests now** button in the **This device** card
   starts all three longer tests at the same time: an 8 s download speed test with latency probes,
   20 latency probes over about 10 s, and a 20 s stability test that checks speed and latency every
-  second. Each test shows detail on the page and plots only its average as one point on the map.
-  Below the map, three live graphs draw the speed, latency and stability samples while the tests
-  run, and keep the last run. The buttons in the Normal tests panel below the map can still start
-  one test on its own. Running all three together shares the link, so read the numbers as a rough
-  guide.
+  second. Each test plots only its average as one point on the map. Below the map, three live
+  graphs draw the speed, latency and stability samples while the tests run, and keep the last run.
+  Running all three together shares the link, so read the numbers as a rough guide.
 - **Location is optional for tests**: basic and normal tests run with location off or blocked.
   A result is added to the map only when location sharing is on and a position is found.
 - **SIGNAL Pro**: a $2/month subscription (AUD, via Stripe Checkout) that removes ads and
   unlocks a read-only API key with up to 100 requests a day. Pro needs a Google sign-in. The
+  small **Get Pro** button in the top bar, next to the Google sign-in, opens the Pro dialog. The
   billing page lets a member change or cancel the plan. No card data touches this app.
 - **Ads**: free visitors see an ad slot below the map. Pro members do not see it. Add the ad
   code in `components/AdSlot.tsx`; the slot hides itself for Pro members.
@@ -127,7 +126,7 @@ Pro costs $2 per month in AUD. The amount and the API daily limit are in `lib/pr
    npx wrangler secret put STRIPE_WEBHOOK_SECRET
    ```
 
-Without these secrets the Pro panel shows that billing is not set up yet. Pro needs Google
+Without these secrets the Pro dialog shows that billing is not set up yet. Pro needs Google
 sign-in, because the subscription is tied to the Google account. Stripe sends subscription
 status changes to the webhook, and the app stores only the status, customer id, subscription id
 and period end in the `subscriptions` table. API keys are stored as SHA-256 hashes in `api_keys`.
@@ -141,7 +140,7 @@ the limit, remaining requests and reset time.
 
 A Google account is optional. It is needed to start Pro.
 The top bar shows a **Sign in with Google** button when signed out. When signed in, it shows
-the Google name, photo and a small menu with the plan, Pro link and **Sign out**. The Pro panel
+the Google name, photo and a small menu with the plan, Pro link and **Sign out**. The Pro dialog
 shows the signed-in account too.
 
 1. In Google Cloud Console, create an OAuth client ID of type **Web application**.
