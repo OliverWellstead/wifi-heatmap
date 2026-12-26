@@ -4,7 +4,6 @@ import {
   normalizeKind,
   type ApiKeyRecord,
   type MeasurementKind,
-  type MeasurementRow,
   type RecentTest,
   type SaveInput,
   type Snapshot,
@@ -14,7 +13,7 @@ import {
   type TestResult,
 } from './types';
 
-/** Optional time window (ms since epoch) for a trip view or export. */
+/** Optional time window (ms since epoch) for a snapshot view. */
 export type Range = { from?: number | null; to?: number | null };
 
 const SCHEMA = `
@@ -28,9 +27,11 @@ const SCHEMA = `
     jitter_ms real not null,
     quality smallint not null check (quality between 0 and 100),
     connection text,
-    radius_km real
+    radius_km real,
+    samples integer not null default 1
   );
   alter table measurements add column if not exists radius_km real;
+  alter table measurements add column if not exists samples integer not null default 1;
   alter table measurements add column if not exists kind text;
   alter table measurements add column if not exists note text;
   create index if not exists measurements_created_at_idx on measurements (created_at desc);
@@ -107,18 +108,19 @@ function d1Range(range: Range | undefined): { clause: string; values: number[] }
 function pointsSql(decimals: 2 | 1, range?: Range): { text: string; values: number[] } {
   const r = pgRange(range);
   const wifi = "coalesce(kind, 'test') = 'test' and coalesce(connection, '') not in ('mobile', 'none')";
+  const w = 'coalesce(samples, 1)';
   return {
     text: `
   select round(lat::numeric, ${decimals})::float8 as lat,
          round(lng::numeric, ${decimals})::float8 as lng,
-         coalesce(round((avg(quality) filter (where ${wifi}))::numeric)::int, 0) as q,
-         coalesce(round((avg(download_mbps) filter (where ${wifi}))::numeric, 1)::float8, 0) as d,
-         coalesce(round((avg(latency_ms) filter (where ${wifi}))::numeric, 1)::float8, 0) as l,
-         count(*)::int as n,
+         coalesce(round((sum(quality::numeric * ${w}) filter (where ${wifi}) / nullif(sum(${w}) filter (where ${wifi}), 0))::numeric)::int, 0) as q,
+         coalesce(round((sum(download_mbps::numeric * ${w}) filter (where ${wifi}) / nullif(sum(${w}) filter (where ${wifi}), 0))::numeric, 1)::float8, 0) as d,
+         coalesce(round((sum(latency_ms::numeric * ${w}) filter (where ${wifi}) / nullif(sum(${w}) filter (where ${wifi}), 0))::numeric, 1)::float8, 0) as l,
+         coalesce(sum(${w}), 0)::int as n,
          (max(extract(epoch from created_at)) * 1000)::float8 as ts,
-         round(avg(coalesce(radius_km, 1))::numeric, 2)::float8 as r,
-         count(*) filter (where ${wifi})::int as wt,
-         count(*) filter (where kind = 'nosignal')::int as nn
+         coalesce(round((sum(coalesce(radius_km, 1)::numeric * ${w}) / nullif(sum(${w}), 0))::numeric, 2)::float8, 1) as r,
+         coalesce(sum(${w}) filter (where ${wifi}), 0)::int as wt,
+         coalesce(sum(${w}) filter (where kind = 'nosignal'), 0)::int as nn
   from measurements
   where lat is not null and lng is not null${r.clause}
   group by 1, 2
@@ -132,11 +134,12 @@ function pointsSql(decimals: 2 | 1, range?: Range): { text: string; values: numb
 function statsSql(range?: Range): { text: string; values: number[] } {
   const r = pgRange(range);
   const wifi = "coalesce(kind, 'test') = 'test' and coalesce(connection, '') not in ('mobile', 'none')";
+  const w = 'coalesce(samples, 1)';
   return {
     text: `
-  select count(*)::int as tests,
-         coalesce(round((avg(case when ${wifi} then download_mbps end))::numeric, 1)::float8, 0) as avg_download,
-         coalesce(round((avg(case when ${wifi} then latency_ms end))::numeric, 1)::float8, 0) as avg_latency,
+  select coalesce(sum(${w}), 0)::int as tests,
+         coalesce(round((sum(download_mbps::numeric * ${w}) filter (where ${wifi}) / nullif(sum(${w}) filter (where ${wifi}), 0))::numeric, 1)::float8, 0) as avg_download,
+         coalesce(round((sum(latency_ms::numeric * ${w}) filter (where ${wifi}) / nullif(sum(${w}) filter (where ${wifi}), 0))::numeric, 1)::float8, 0) as avg_latency,
          coalesce(round((percentile_cont(0.5) within group (order by case when ${wifi} then quality end))::numeric), 0)::int as median_quality
   from measurements
   where lat is not null and lng is not null${r.clause}
@@ -178,6 +181,7 @@ type Row = {
   radiusKm: number | null;
   kind: MeasurementKind | null;
   note: string | null;
+  samples: number;
 };
 
 type Cell = {
@@ -294,6 +298,7 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
         quality integer not null check (quality between 0 and 100),
         connection text,
         radius_km real,
+        samples integer not null default 1,
         kind text,
         note text
       )`,
@@ -308,7 +313,8 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
     .prepare('create index if not exists measurements_geo_idx on measurements (lat, lng)')
     .run();
   for (const sql of [
-        'alter table measurements add column radius_km real',
+    'alter table measurements add column radius_km real',
+    'alter table measurements add column samples integer not null default 1',
     'alter table measurements add column kind text',
     'alter table measurements add column note text',
   ]) {
@@ -377,7 +383,8 @@ async function d1Snapshot(db: D1DatabaseLike, range?: Range): Promise<Snapshot> 
   const result = await d1Stmt(
     db,
     `select cast(id as text) as id, created_at as ts, lat, lng,
-            download_mbps, latency_ms, quality, connection, radius_km, kind
+            download_mbps, latency_ms, quality, connection, radius_km, kind,
+            coalesce(samples, 1) as samples
      from measurements
      where true${r.clause}`,
     r.values,
@@ -393,6 +400,7 @@ async function d1Snapshot(db: D1DatabaseLike, range?: Range): Promise<Snapshot> 
     connection: row.connection == null ? null : String(row.connection),
     radiusKm: row.radius_km == null ? null : Number(row.radius_km),
     kind: row.kind == null ? null : normalizeKind(row.kind),
+    samples: Math.max(1, Math.round(Number(row.samples ?? 1))),
   }));
 
   const elapsed = Date.now() - started;
@@ -431,6 +439,54 @@ function clampTimestamp(at: number | null | undefined): number {
   return Math.min(now + 300_000, Math.max(earliest, Math.round(at)));
 }
 
+/** What a stored row looks like on the map: Wi-Fi test, no signal, or mobile data. */
+function categoryOf(kind: MeasurementKind, connection: string | null): MeasurementKind {
+  if (kind === 'test' && connection !== 'mobile' && connection !== 'none') return 'test';
+  if (kind === 'nosignal') return 'nosignal';
+  return 'mobile';
+}
+
+type MergedRow = {
+  id: string | number;
+  ts: number;
+  downloadMbps: number;
+  latencyMs: number;
+  jitterMs: number;
+  quality: number;
+  radiusKm: number | null;
+  samples: number;
+};
+
+type NewValues = {
+  downloadMbps: number;
+  latencyMs: number;
+  jitterMs: number;
+  quality: number;
+  radiusKm: number | null;
+  ts: number;
+};
+
+/** Averages a new test into the row that already sits on the same map point. */
+function mergeIntoExisting(old: MergedRow, next: NewValues): MergedRow {
+  const count = Math.max(1, Math.round(old.samples || 1));
+  const samples = count + 1;
+  const avg = (a: number, b: number, places: number) =>
+    roundTo((a * count + b) / samples, places);
+  return {
+    id: old.id,
+    ts: Math.max(old.ts, next.ts),
+    downloadMbps: avg(old.downloadMbps, next.downloadMbps, 2),
+    latencyMs: avg(old.latencyMs, next.latencyMs, 2),
+    jitterMs: avg(old.jitterMs, next.jitterMs, 2),
+    quality: Math.max(
+      0,
+      Math.min(100, Math.round((old.quality * count + next.quality) / samples)),
+    ),
+    radiusKm: avg(old.radiusKm ?? 1, next.radiusKm ?? 1, 2),
+    samples,
+  };
+}
+
 export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
   const kind = normalizeKind(input.kind);
   // Only a real Wi-Fi speed test has a quality score; marks and probes are 0.
@@ -457,15 +513,74 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
       ? Math.min(10, Math.max(1, input.radiusKm))
       : null;
   const ts = clampTimestamp(input.at);
+  const category = categoryOf(kind, connection);
+  const next: NewValues = { downloadMbps, latencyMs, jitterMs, quality, radiusKm, ts };
+  const resultFor = (row: MergedRow): TestResult => ({
+    id: row.id,
+    ts: row.ts,
+    downloadMbps: row.downloadMbps,
+    latencyMs: row.latencyMs,
+    jitterMs: row.jitterMs,
+    quality: row.quality,
+    lat,
+    lng,
+    k: category,
+  });
 
   const d1 = await getD1();
   if (d1) {
     try {
       await ensureD1Schema(d1);
+      if (lat != null && lng != null) {
+        const existing = await d1
+          .prepare(
+            `select cast(id as text) as id, created_at as ts, download_mbps, latency_ms,
+                    jitter_ms, quality, radius_km, coalesce(samples, 1) as samples
+             from measurements
+             where lat = ? and lng = ? and coalesce(kind, 'test') = ?
+             order by id desc
+             limit 1`,
+          )
+          .bind(lat, lng, category)
+          .first<Record<string, unknown>>();
+        if (existing) {
+          const old: MergedRow = {
+            id: String(existing.id),
+            ts: Number(existing.ts),
+            downloadMbps: Number(existing.download_mbps),
+            latencyMs: Number(existing.latency_ms),
+            jitterMs: Number(existing.jitter_ms),
+            quality: Number(existing.quality),
+            radiusKm: existing.radius_km == null ? null : Number(existing.radius_km),
+            samples: Number(existing.samples ?? 1),
+          };
+          const merged = mergeIntoExisting(old, next);
+          await d1
+            .prepare(
+              `update measurements
+               set created_at = ?, download_mbps = ?, latency_ms = ?, jitter_ms = ?,
+                   quality = ?, radius_km = ?, samples = ?
+               where id = ?`,
+            )
+            .bind(
+              merged.ts,
+              merged.downloadMbps,
+              merged.latencyMs,
+              merged.jitterMs,
+              merged.quality,
+              merged.radiusKm,
+              merged.samples,
+              merged.id,
+            )
+            .run();
+          clearSnapshotCache();
+          return resultFor(merged);
+        }
+      }
       const row = await d1
         .prepare(
-          `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection, radius_km, kind, note)
-           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection, radius_km, kind, note, samples)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
            returning id`,
         )
         .bind(
@@ -478,22 +593,12 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
           quality,
           connection,
           radiusKm,
-          kind,
+          category,
           note,
         )
         .first<{ id: number | string }>();
       clearSnapshotCache();
-      return {
-        id: String(row?.id ?? ts),
-        ts,
-        downloadMbps,
-        latencyMs,
-        jitterMs,
-        quality,
-        lat,
-        lng,
-        k: kind,
-      };
+      return resultFor({ ...next, id: String(row?.id ?? ts), samples: 1 });
     } catch (error) {
       console.error('[signal] d1 write failed, falling back', error);
     }
@@ -502,26 +607,91 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
   const pool = await getPool();
   if (pool) {
     try {
+      if (lat != null && lng != null) {
+        const { rows } = await pool.query<Record<string, unknown>>(
+          `select id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts,
+                  download_mbps, latency_ms, jitter_ms, quality, radius_km,
+                  coalesce(samples, 1) as samples
+           from measurements
+           where lat = $1 and lng = $2 and coalesce(kind, 'test') = $3
+           order by id desc
+           limit 1`,
+          [lat, lng, category],
+        );
+        if (rows[0]) {
+          const r = rows[0];
+          const old: MergedRow = {
+            id: String(r.id),
+            ts: Number(r.ts),
+            downloadMbps: Number(r.download_mbps),
+            latencyMs: Number(r.latency_ms),
+            jitterMs: Number(r.jitter_ms),
+            quality: Number(r.quality),
+            radiusKm: r.radius_km == null ? null : Number(r.radius_km),
+            samples: Number(r.samples ?? 1),
+          };
+          const merged = mergeIntoExisting(old, next);
+          await pool.query(
+            `update measurements
+             set created_at = to_timestamp($2 / 1000.0), download_mbps = $3, latency_ms = $4,
+                 jitter_ms = $5, quality = $6, radius_km = $7, samples = $8
+             where id = $1::bigint`,
+            [
+              merged.id,
+              merged.ts,
+              merged.downloadMbps,
+              merged.latencyMs,
+              merged.jitterMs,
+              merged.quality,
+              merged.radiusKm,
+              merged.samples,
+            ],
+          );
+          clearSnapshotCache();
+          return resultFor(merged);
+        }
+      }
       const { rows } = await pool.query<{ id: string; ts: number }>(
-        `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection, radius_km, kind, note)
-         values (to_timestamp($1 / 1000.0), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        `insert into measurements (created_at, lat, lng, download_mbps, latency_ms, jitter_ms, quality, connection, radius_km, kind, note, samples)
+         values (to_timestamp($1 / 1000.0), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)
          returning id::text as id, (extract(epoch from created_at) * 1000)::float8 as ts`,
-        [ts, lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection, radiusKm, kind, note],
+        [ts, lat, lng, downloadMbps, latencyMs, jitterMs, quality, connection, radiusKm, category, note],
       );
       clearSnapshotCache();
-      return {
-        id: rows[0].id,
-        ts: Number(rows[0].ts),
-        downloadMbps,
-        latencyMs,
-        jitterMs,
-        quality,
-        lat,
-        lng,
-        k: kind,
-      };
+      return resultFor({ ...next, id: rows[0].id, ts: Number(rows[0].ts), samples: 1 });
     } finally {
       await closePool(pool);
+    }
+  }
+
+  if (lat != null && lng != null) {
+    for (let i = MEMORY.length - 1; i >= 0; i -= 1) {
+      const row = MEMORY[i];
+      if (row.lat === lat && row.lng === lng && normalizeKind(row.kind) === category) {
+        const old: MergedRow = {
+          id: row.id,
+          ts: row.ts,
+          downloadMbps: row.downloadMbps,
+          latencyMs: row.latencyMs,
+          jitterMs: row.jitterMs,
+          quality: row.quality,
+          radiusKm: row.radiusKm,
+          samples: row.samples ?? 1,
+        };
+        const merged = mergeIntoExisting(old, next);
+        MEMORY[i] = {
+          ...row,
+          ts: merged.ts,
+          downloadMbps: merged.downloadMbps,
+          latencyMs: merged.latencyMs,
+          jitterMs: merged.jitterMs,
+          quality: merged.quality,
+          radiusKm: merged.radiusKm,
+          samples: merged.samples,
+        };
+        clearSnapshotCache();
+        return resultFor(merged);
+      }
     }
   }
 
@@ -537,13 +707,14 @@ export async function saveMeasurement(input: SaveInput): Promise<TestResult> {
     quality,
     connection,
     radiusKm,
-    kind,
+    kind: category,
     note,
+    samples: 1,
   });
   if (MEMORY.length > 5000) MEMORY.splice(0, MEMORY.length - 5000);
   clearSnapshotCache();
 
-  return { id, ts, downloadMbps, latencyMs, jitterMs, quality, lat, lng, k: kind };
+  return resultFor({ ...next, id, samples: 1 });
 }
 
 /* ------------------------------------------------------------------ */
@@ -663,9 +834,10 @@ type AggRow = {
   connection: string | null;
   radiusKm: number | null;
   kind: MeasurementKind | null;
+  samples: number;
 };
 
-/** Builds the map points, stats, median and recent list from raw rows. */
+/** Builds the map points, stats, median and recent list from stored rows. */
 function aggregateRows(
   rows: AggRow[],
   decimals: 2 | 1,
@@ -693,16 +865,17 @@ function aggregateRows(
     };
 
     const kind = normalizeKind(row.kind);
+    const samples = Math.max(1, Math.round(row.samples || 1));
     const wifiTest = kind === 'test' && row.connection !== 'mobile' && row.connection !== 'none';
     if (wifiTest) {
-      cell.qSum += row.quality;
-      cell.dSum += row.downloadMbps;
-      cell.lSum += row.latencyMs;
-      cell.wt += 1;
+      cell.qSum += row.quality * samples;
+      cell.dSum += row.downloadMbps * samples;
+      cell.lSum += row.latencyMs * samples;
+      cell.wt += samples;
     }
-    if (kind === 'nosignal') cell.nn += 1;
-    cell.rSum += row.radiusKm ?? 1;
-    cell.n += 1;
+    if (kind === 'nosignal') cell.nn += samples;
+    cell.rSum += (row.radiusKm ?? 1) * samples;
+    cell.n += samples;
     cell.ts = Math.max(cell.ts, row.ts);
     cells.set(key, cell);
   }
@@ -744,11 +917,18 @@ function aggregateRows(
     isWifiTest(row.kind, row.connection),
   );
 
+  const weightOf = (row: AggRow) => Math.max(1, Math.round(row.samples || 1));
   const stats: SnapshotStats = {
-    tests: mappedRows.length,
-    avgDownload: average(wifiRows.map((row) => row.downloadMbps)),
-    avgLatency: average(wifiRows.map((row) => row.latencyMs)),
-    medianQuality: median(wifiRows.map((row) => row.quality).sort((a, b) => a - b)),
+    tests: mappedRows.reduce((sum, row) => sum + weightOf(row), 0),
+    avgDownload: weightedAverage(
+      wifiRows.map((row) => ({ value: row.downloadMbps, weight: weightOf(row) })),
+    ),
+    avgLatency: weightedAverage(
+      wifiRows.map((row) => ({ value: row.latencyMs, weight: weightOf(row) })),
+    ),
+    medianQuality: weightedMedian(
+      wifiRows.map((row) => ({ value: row.quality, weight: weightOf(row) })),
+    ),
   };
 
   return {
@@ -767,101 +947,26 @@ function memorySnapshot(range?: Range): Snapshot {
   );
 }
 
-/** Raw rows for the trip export (CSV, GeoJSON, GPX). */
-export async function getMeasurements(range?: Range): Promise<MeasurementRow[]> {
-  const d1 = await getD1();
-  if (d1) {
-    try {
-      await ensureD1Schema(d1);
-      const r = d1Range(range);
-      const result = await d1Stmt(
-        d1,
-        `select created_at as ts, lat, lng, download_mbps, latency_ms, jitter_ms, quality,
-                kind, connection, note
-         from measurements
-         where true${r.clause}
-         order by created_at asc
-         limit 20000`,
-        r.values,
-      ).all<Record<string, unknown>>();
-      return result.results.map((row) => ({
-        ts: Number(row.ts),
-        lat: row.lat == null ? null : Number(row.lat),
-        lng: row.lng == null ? null : Number(row.lng),
-        downloadMbps: Number(row.download_mbps),
-        latencyMs: Number(row.latency_ms),
-        jitterMs: Number(row.jitter_ms),
-        quality: Number(row.quality),
-        kind: normalizeKind(row.kind),
-        connection: row.connection == null ? null : String(row.connection),
-        note: row.note == null ? null : String(row.note),
-      }));
-    } catch (error) {
-      console.error('[signal] d1 export read failed, falling back', error);
-    }
+function weightedAverage(rows: { value: number; weight: number }[]): number {
+  let sum = 0;
+  let weight = 0;
+  for (const row of rows) {
+    sum += row.value * row.weight;
+    weight += row.weight;
   }
-
-  const pool = await getPool();
-  if (pool) {
-    try {
-      const r = pgRange(range);
-      const { rows } = await pool.query<Record<string, unknown>>(
-        `select (extract(epoch from created_at) * 1000)::float8 as ts, lat, lng,
-                download_mbps, latency_ms, jitter_ms, quality, coalesce(kind, 'test') as kind,
-                connection, note
-         from measurements
-         where true${r.clause}
-         order by created_at asc
-         limit 20000`,
-        r.values,
-      );
-      return rows.map((row) => ({
-        ts: Number(row.ts),
-        lat: row.lat == null ? null : Number(row.lat),
-        lng: row.lng == null ? null : Number(row.lng),
-        downloadMbps: Number(row.download_mbps),
-        latencyMs: Number(row.latency_ms),
-        jitterMs: Number(row.jitter_ms),
-        quality: Number(row.quality),
-        kind: normalizeKind(row.kind),
-        connection: row.connection == null ? null : String(row.connection),
-        note: row.note == null ? null : String(row.note),
-      }));
-    } catch (error) {
-      console.error('[signal] export query failed, falling back to memory', error);
-    } finally {
-      await closePool(pool);
-    }
-  }
-
-  return MEMORY.filter((row) => inRange(row.ts, range)).map((row) => ({
-    ts: row.ts,
-    lat: row.lat,
-    lng: row.lng,
-    downloadMbps: row.downloadMbps,
-    latencyMs: row.latencyMs,
-    jitterMs: row.jitterMs,
-    quality: row.quality,
-    kind: normalizeKind(row.kind),
-    connection: row.connection,
-    note: row.note,
-  }));
+  return weight > 0 ? roundTo(sum / weight, 1) : 0;
 }
 
-function average(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sum = values.reduce((acc, value) => acc + value, 0);
-  return roundTo(sum / values.length, 1);
-}
-
-function median(sortedValues: number[]): number {
-  if (sortedValues.length === 0) return 0;
-  const middle = Math.floor(sortedValues.length / 2);
-  const value =
-    sortedValues.length % 2 === 0
-      ? (sortedValues[middle - 1] + sortedValues[middle]) / 2
-      : sortedValues[middle];
-  return Math.round(value);
+function weightedMedian(rows: { value: number; weight: number }[]): number {
+  if (rows.length === 0) return 0;
+  const sorted = [...rows].sort((a, b) => a.value - b.value);
+  const total = sorted.reduce((sum, row) => sum + row.weight, 0);
+  let seen = 0;
+  for (const row of sorted) {
+    seen += row.weight;
+    if (seen >= total / 2) return Math.round(row.value);
+  }
+  return Math.round(sorted[sorted.length - 1].value);
 }
 
 /* ------------------------------------------------------------------ */

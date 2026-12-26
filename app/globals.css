@@ -1640,25 +1640,6 @@ body::before {
   cursor: default;
 }
 
-.export-links {
-  display: inline-flex;
-  gap: 8px;
-  align-items: center;
-  font-family: var(--mono);
-  font-size: 9px;
-  color: var(--dim);
-}
-
-.export-links a {
-  color: var(--accent);
-  text-decoration: none;
-  border-bottom: 1px solid transparent;
-}
-
-.export-links a:hover {
-  border-bottom-color: var(--accent);
-}
-
 .trip-box {
   display: flex;
   flex-direction: column;

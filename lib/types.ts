@@ -113,20 +113,6 @@ export type SaveInput = {
   at?: number | null;
 };
 
-/** One raw stored row, used by the trip export. */
-export type MeasurementRow = {
-  ts: number;
-  lat: number | null;
-  lng: number | null;
-  downloadMbps: number;
-  latencyMs: number;
-  jitterMs: number;
-  quality: number;
-  kind: MeasurementKind;
-  connection: string | null;
-  note: string | null;
-};
-
 export function normalizeKind(value: unknown): MeasurementKind {
   return value === 'mobile' || value === 'nosignal' ? value : 'test';
 }

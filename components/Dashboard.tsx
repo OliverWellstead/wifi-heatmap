@@ -1067,9 +1067,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
             ? 100
             : 0;
 
-  const intervalLabel =
-    INTERVALS.find((option) => option.value === intervalSec)?.label.toLowerCase() ?? '1 min';
-
   return (
     <div className="shell">
       <header className="topbar">
@@ -1133,12 +1130,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               then paints each result on a shared heatmap. It also marks the pockets with no
               signal at all.
             </p>
-            <div className="hero-notes">
-              <span>up to 2 MB per test</span>
-              <span>every {intervalLabel}</span>
-              <span>logs dead zones offline</span>
-              <span>keeps testing when hidden</span>
-            </div>
             {authNote && (
               <p className="hero-notice" role="status">
                 {authNote}
@@ -1156,14 +1147,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                   All time · {formatCount(snapshot.stats.tests)} mapped
                   {pendingResultCount(pending) > 0 ? ` · ${pendingResultCount(pending)} waiting` : ''}
                 </p>
-              </div>
-              <div className="map-tools">
-                <span className="export-links">
-                  Export:
-                  <a href="/api/results/export?format=csv">CSV</a>
-                  <a href="/api/results/export?format=geojson">GeoJSON</a>
-                  <a href="/api/results/export?format=gpx">GPX</a>
-                </span>
               </div>
             </header>
 
@@ -1345,7 +1328,7 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
               {waitingResults > 0 && (
                 <p className="setting-hint trip-status">
                   {waitingResults} point{waitingResults === 1 ? '' : 's'} waiting to upload. They
-                  join the export after sync.
+                  join the map after sync.
                 </p>
               )}
             </div>
@@ -1364,7 +1347,6 @@ export default function Dashboard({ initial }: { initial: Snapshot }) {
                   'Auto-test off'
                 )}
               </span>
-              <span>up to 2 MB / test</span>
             </div>
 
             {geoNote && <p className="notice">{geoNote}</p>}
