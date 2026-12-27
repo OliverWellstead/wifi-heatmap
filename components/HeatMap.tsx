@@ -17,6 +17,31 @@ const MAX_LAT = 85.05112878;
 const TRANSPARENT =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
+// Distance to nearby tests, used to give every spot a similar brush size.
+const SPACING_CACHE = new WeakMap<SnapshotPoint[], Map<SnapshotPoint, number>>();
+
+function spacingsFor(points: SnapshotPoint[]): Map<SnapshotPoint, number> {
+  let spacings = SPACING_CACHE.get(points);
+  if (!spacings) {
+    spacings = new Map();
+    const tested = points.filter((point) => (point.k ?? 'test') === 'test');
+    for (const point of tested) {
+      const distances: number[] = [];
+      for (const other of tested) {
+        if (other === point) continue;
+        distances.push(
+          distanceKm(point.lat, point.lng, other.lat, other.lng),
+        );
+      }
+      distances.sort((a, b) => a - b);
+      const pick = distances[Math.min(3, distances.length - 1)];
+      spacings.set(point, Number.isFinite(pick) ? pick : 0);
+    }
+    SPACING_CACHE.set(points, spacings);
+  }
+  return spacings;
+}
+
 function mercatorY(lat: number): number {
   const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
   const radians = (clamped * Math.PI) / 180;
@@ -52,7 +77,7 @@ function buildHeatCanvas(
   const qualitySums = new Float32Array(width * height);
   const darkWeights = new Float32Array(width * height);
   const greyWeights = new Float32Array(width * height);
-  const peaks = new Float32Array(width * height);
+  const coverage = new Float32Array(width * height);
 
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
@@ -65,6 +90,7 @@ function buildHeatCanvas(
   const SPREAD = 2.4;
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
+  const spacings = spacingsFor(points);
 
   for (const point of points) {
     let lng = point.lng;
@@ -77,12 +103,11 @@ function buildHeatCanvas(
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
 
-    // Radius follows how far the device moved since the last test (2–10 km).
-    // Good Wi-Fi spreads a little wider so the best places stand out.
-    const goodBoost =
-      kind === 'test' ? 1 + 0.8 * Math.max(0, Math.min(1, (point.q - 55) / 45)) : 1;
-    const radiusKm =
-      Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD * goodBoost;
+    // Use the local gap between tests for the brush size, so nearby spots
+    // blend into one smooth field instead of forming separate patches.
+    const spacing = spacings.get(point) ?? 0;
+    const fallback = Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD;
+    const radiusKm = Math.min(20, Math.max(5, spacing > 0 ? spacing * 2.2 : fallback));
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
@@ -128,7 +153,7 @@ function buildHeatCanvas(
         } else {
           greyWeights[index] += influence;
         }
-        if (influence > peaks[index]) peaks[index] = influence;
+        coverage[index] += influence;
       }
     }
   }
@@ -160,7 +185,7 @@ function buildHeatCanvas(
       // Opacity comes from the nearest location only, not from the test count.
       // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
       const qualityBoost = 0.75 + 1.0 * (avgQuality / 100);
-      const alpha = Math.min(1, (1 - Math.exp(-1.35 * peaks[index])) * qualityBoost) * 255;
+      const alpha = Math.min(1, (1 - Math.exp(-0.9 * coverage[index])) * qualityBoost) * 255;
       const offset = index * 4;
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
