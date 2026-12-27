@@ -1724,6 +1724,24 @@ body::before {
   }
 }
 
+.map-btn.on {
+  border-color: rgba(10, 124, 95, 0.5);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.map-toggle-dot {
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  background: transparent;
+}
+
+.map-toggle-dot.on {
+  background: currentColor;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

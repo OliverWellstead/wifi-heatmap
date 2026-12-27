@@ -47,6 +47,7 @@ function buildHeatUrl(
   const reds = new Float32Array(width * height);
   const greens = new Float32Array(width * height);
   const blues = new Float32Array(width * height);
+  const qualities = new Float32Array(width * height);
   const peaks = new Float32Array(width * height);
 
   const KM_PER_DEG_LAT = 110.574;
@@ -79,7 +80,11 @@ function buildHeatUrl(
           : [126, 132, 141];
 
     // Radius follows how far the device moved since the last test (2–10 km).
-    const radiusKm = Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD;
+    // Good Wi-Fi spreads a little wider so the best places stand out.
+    const goodBoost =
+      kind === 'test' ? 1 + 0.4 * Math.max(0, Math.min(1, (point.q - 55) / 45)) : 1;
+    const radiusKm =
+      Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD * goodBoost;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
@@ -121,6 +126,7 @@ function buildHeatUrl(
         reds[index] += influence * pointRed;
         greens[index] += influence * pointGreen;
         blues[index] += influence * pointBlue;
+        qualities[index] += influence * (kind === 'test' ? point.q : 0);
         if (influence > peaks[index]) peaks[index] = influence;
       }
     }
@@ -153,7 +159,10 @@ function buildHeatUrl(
       const green = Math.round(greens[index] / weight);
       const blue = Math.round(blues[index] / weight);
       // Opacity comes from the nearest location only, not from the test count.
-      const alpha = Math.min(0.9, 1 - Math.exp(-1.15 * peaks[index])) * 255;
+      // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
+      const avgQuality = qualities[index] / weight;
+      const qualityBoost = 0.7 + 0.6 * (Math.max(0, Math.min(100, avgQuality)) / 100);
+      const alpha = Math.min(0.96, (1 - Math.exp(-1.15 * peaks[index])) * qualityBoost) * 255;
       const offset = index * 4;
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
@@ -205,11 +214,13 @@ function HeatMap({
   const searchMarkerRef = useRef<Marker | null>(null);
   const redrawRef = useRef<() => void>(() => {});
   const pointsRef = useRef(points);
+  const showPointsRef = useRef(true);
   const meRef = useRef<Coords | null>(me);
   const focusRef = useRef<number | null>(null);
   const focusKeyRef = useRef<number | null>(focusKey);
   const hadPointsRef = useRef(false);
   const landRef = useRef<LandMask | null>(null);
+  const [showPoints, setShowPoints] = useState(true);
   const [ownPos, setOwnPos] = useState<Coords | null>(null);
   const [locating, setLocating] = useState(false);
   const [locMsg, setLocMsg] = useState('');
@@ -247,6 +258,32 @@ function HeatMap({
   useEffect(() => {
     setOwnPos(null);
   }, [me]);
+
+  // The Points toggle is remembered on this device.
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('signal.points.v1') === 'off') setShowPoints(false);
+    } catch {
+      /* storage is unavailable */
+    }
+  }, []);
+
+  useEffect(() => {
+    showPointsRef.current = showPoints;
+    redrawRef.current();
+  }, [showPoints]);
+
+  const togglePoints = () => {
+    setShowPoints((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem('signal.points.v1', next ? 'on' : 'off');
+      } catch {
+        /* storage is unavailable */
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -286,7 +323,7 @@ function HeatMap({
       L.control.attribution({ position: 'bottomright', prefix: false }).addTo(map);
 
       const overlay: ImageOverlay = L.imageOverlay(TRANSPARENT, map.getBounds(), {
-        opacity: 0.82,
+        opacity: 0.86,
         interactive: false,
         className: 'signal-heat',
       }).addTo(map);
@@ -320,7 +357,7 @@ function HeatMap({
 
         markerLayer.clearLayers();
         // Dots only show when zoomed in; far out the heat alone is shown.
-        if (map.getZoom() >= 6 && allPoints.length > 0) {
+        if (showPointsRef.current && map.getZoom() >= 6 && allPoints.length > 0) {
           for (const point of allPoints.slice(0, 700)) {
             if (!padded.contains([point.lat, point.lng])) continue;
             const kind = point.k ?? 'test';
@@ -539,6 +576,18 @@ function HeatMap({
               <span className="spinner tiny" /> updating
             </span>
           )}
+          <button
+            type="button"
+            className={`map-btn ${showPoints ? 'on' : ''}`}
+            role="switch"
+            aria-checked={showPoints}
+            aria-label="Show point dots"
+            title="Show or hide the test dots"
+            onClick={togglePoints}
+          >
+            <span className={`map-toggle-dot ${showPoints ? 'on' : ''}`} aria-hidden="true" />
+            Points {showPoints ? 'on' : 'off'}
+          </button>
           <button
             type="button"
             className="map-btn"
