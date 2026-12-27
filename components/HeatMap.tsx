@@ -5,7 +5,7 @@ import 'leaflet/dist/leaflet.css';
 import type { ImageOverlay, LayerGroup, Map as LeafletMap, Marker } from 'leaflet';
 import { gradeOf, qualityColor, qualityGradient, qualityRgb } from '@/lib/quality';
 import { timeAgo } from '@/lib/format';
-import { loadLandMask, type LandMask, type LandTester } from '@/lib/land';
+import { loadLandMask, type LandMask } from '@/lib/land';
 import type { SnapshotPoint } from '@/lib/types';
 import { getApproxLocation, locationErrorMessage, type Coords } from '@/lib/measure';
 
@@ -28,20 +28,23 @@ function mercatorY(lat: number): number {
  * smooth it while stretching the image over the current map bounds.
  * Pixels over water are left empty so the heat stays on land.
  */
-function buildHeatUrl(
+const HEAT_WIDTH = 288;
+
+/**
+ * Paints an average-quality field into a small grid. The browser smooths it
+ * while it is stretched over the map, then the land shapes clip it.
+ */
+function buildHeatCanvas(
   points: SnapshotPoint[],
   bounds: Bounds,
-  aspect: number,
-  isLand: LandTester | null,
-): string {
-  const width = 288;
-  const height = Math.max(64, Math.min(360, Math.round(width / Math.max(0.6, aspect))));
-
+  width: number,
+  height: number,
+): HTMLCanvasElement | null {
   const northY = mercatorY(bounds.north);
   const southY = mercatorY(bounds.south);
   const spanY = northY - southY;
   const spanX = bounds.east - bounds.west;
-  if (spanX <= 0 || spanY <= 0) return TRANSPARENT;
+  if (spanX <= 0 || spanY <= 0) return null;
 
   const weights = new Float32Array(width * height);
   const reds = new Float32Array(width * height);
@@ -136,40 +139,10 @@ function buildHeatUrl(
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext('2d');
-  if (!context) return TRANSPARENT;
+  if (!context) return null;
 
   const image = context.createImageData(width, height);
   const data = image.data;
-
-  const rowLat = new Float32Array(height);
-  const subLat = [
-    new Float32Array(height),
-    new Float32Array(height),
-    new Float32Array(height),
-  ];
-  // Mark every land pixel first. Coast pixels later get a partial alpha so the
-  // heat follows the land edge smoothly instead of stopping on a square grid.
-  const landGrid = isLand ? new Uint8Array(width * height) : null;
-  for (let py = 0; py < height; py++) {
-    const y = northY - ((py + 0.5) / height) * spanY;
-    rowLat[py] = Math.atan(Math.sinh(y)) / DEG_TO_RAD;
-    if (landGrid && isLand) {
-      const lat = rowLat[py];
-      const row = py * width;
-      for (let px = 0; px < width; px++) {
-        landGrid[row + px] = isLand(
-          lat,
-          bounds.west + ((px + 0.5) / width) * spanX,
-        )
-          ? 1
-          : 0;
-      }
-      for (let s = 0; s < 3; s++) {
-        const ySub = northY - ((py + (s + 0.5) / 3) / height) * spanY;
-        subLat[s][py] = Math.atan(Math.sinh(ySub)) / DEG_TO_RAD;
-      }
-    }
-  }
 
   for (let py = 0; py < height; py++) {
     const row = py * width;
@@ -177,31 +150,6 @@ function buildHeatUrl(
       const index = row + px;
       const weight = weights[index];
       if (weight < 0.035) continue;
-      let coverage = 1;
-      if (landGrid && isLand) {
-        if (!landGrid[index]) continue;
-        const edge =
-          px === 0 ||
-          px === width - 1 ||
-          py === 0 ||
-          py === height - 1 ||
-          !landGrid[index - 1] ||
-          !landGrid[index + 1] ||
-          !landGrid[index - width] ||
-          !landGrid[index + width];
-        if (edge) {
-          let inside = 0;
-          for (let sy = 0; sy < 3; sy++) {
-            const lat = subLat[sy][py];
-            for (let sx = 0; sx < 3; sx++) {
-              const lng = bounds.west + ((px + (sx + 0.5) / 3) / width) * spanX;
-              if (isLand(lat, lng)) inside += 1;
-            }
-          }
-          coverage = inside / 9;
-          if (coverage === 0) continue;
-        }
-      }
       const red = Math.round(reds[index] / weight);
       const green = Math.round(greens[index] / weight);
       const blue = Math.round(blues[index] / weight);
@@ -214,12 +162,67 @@ function buildHeatUrl(
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
       data[offset + 2] = Math.max(0, Math.min(255, blue));
-      data[offset + 3] = Math.round(alpha * coverage);
+      data[offset + 3] = Math.round(alpha);
     }
   }
 
   context.putImageData(image, 0, 0);
-  return canvas.toDataURL('image/png');
+  return canvas;
+}
+
+type ClipCache = { current: { key: string; canvas: HTMLCanvasElement } | null };
+
+function buildHeatUrl(
+  points: SnapshotPoint[],
+  bounds: Bounds,
+  size: { x: number; y: number },
+  mask: LandMask | null,
+  clipCache: ClipCache,
+): string {
+  const spanX = bounds.east - bounds.west;
+  const spanY = mercatorY(bounds.north) - mercatorY(bounds.south);
+  if (spanX <= 0 || spanY <= 0) return TRANSPARENT;
+
+  const lowHeight = Math.max(64, Math.min(360, Math.round(HEAT_WIDTH * (spanY / spanX))));
+  const heat = buildHeatCanvas(points, bounds, HEAT_WIDTH, lowHeight);
+  if (!heat) return TRANSPARENT;
+
+  // The overlay covers the map plus its padding (1.5x the screen size).
+  const dpr = typeof window === 'undefined' ? 1 : Math.min(1.5, window.devicePixelRatio || 1);
+  const outWidth = Math.max(1, Math.min(1600, Math.round(size.x * 1.5 * dpr)));
+  const outHeight = Math.max(1, Math.round(outWidth * (spanY / spanX)));
+  const out = document.createElement('canvas');
+  out.width = outWidth;
+  out.height = outHeight;
+  const context = out.getContext('2d');
+  if (!context) return TRANSPARENT;
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(heat, 0, 0, outWidth, outHeight);
+
+  // Clip the heat to the exact land shapes at full overlay resolution.
+  if (mask) {
+    const key = `${bounds.west},${bounds.east},${bounds.north},${bounds.south},${outWidth},${outHeight}`;
+    if (clipCache.current?.key !== key) {
+      const clip = document.createElement('canvas');
+      clip.width = outWidth;
+      clip.height = outHeight;
+      const clipContext = clip.getContext('2d');
+      if (clipContext) {
+        mask.paint(clipContext, { ...bounds, width: outWidth, height: outHeight });
+        clipCache.current = { key, canvas: clip };
+      } else {
+        clipCache.current = null;
+      }
+    }
+    if (clipCache.current) {
+      context.globalCompositeOperation = 'destination-in';
+      context.drawImage(clipCache.current.canvas, 0, 0);
+      context.globalCompositeOperation = 'source-over';
+    }
+  }
+
+  return out.toDataURL('image/png');
 }
 
 function popupHtml(point: SnapshotPoint): string {
@@ -267,6 +270,7 @@ function HeatMap({
   const focusKeyRef = useRef<number | null>(focusKey);
   const hadPointsRef = useRef(false);
   const landRef = useRef<LandMask | null>(null);
+  const clipCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const [showPoints, setShowPoints] = useState(true);
   const [ownPos, setOwnPos] = useState<Coords | null>(null);
   const [locating, setLocating] = useState(false);
@@ -393,12 +397,10 @@ function HeatMap({
         };
 
         const mask = landRef.current;
-        const tester = mask ? mask.within(bounds) : null;
-
         overlay.setBounds(padded);
         overlay.setUrl(
           allPoints.length > 0
-            ? buildHeatUrl(allPoints, bounds, size.x / Math.max(1, size.y), tester)
+            ? buildHeatUrl(allPoints, bounds, size, mask, clipCacheRef)
             : TRANSPARENT,
         );
 

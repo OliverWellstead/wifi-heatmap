@@ -1,115 +1,84 @@
 /**
- * Coarse land mask used to keep the heat overlay off the sea and large lakes.
+ * Land shapes for the heat overlay. Shapes are painted as vectors into a
+ * canvas, so the heat follows the waterline at the exact map pixel size.
  * Rings are stored as [minX, minY, maxX, maxY, x0, y0, x1, y1, ...] in degrees.
  */
 type Ring = number[];
-type Poly = { rings: Ring[]; minX: number; minY: number; maxX: number; maxY: number };
 
-export type LandTester = (lat: number, lng: number) => boolean;
-
-export type LandMask = {
-  /** Returns a faster tester pre-filtered to polygons near these bounds. */
-  within(bounds: { west: number; east: number; north: number; south: number }): LandTester;
+export type HeatView = {
+  west: number;
+  east: number;
+  north: number;
+  south: number;
+  width: number;
+  height: number;
 };
 
-function toPolys(polys: Ring[][]): Poly[] {
-  return polys.map((rings) => {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const ring of rings) {
-      if (ring[0] < minX) minX = ring[0];
-      if (ring[1] < minY) minY = ring[1];
-      if (ring[2] > maxX) maxX = ring[2];
-      if (ring[3] > maxY) maxY = ring[3];
-    }
-    return { rings, minX, minY, maxX, maxY };
-  });
+export type LandMask = {
+  /** Paints land as a white mask on a transparent canvas and cuts out lakes. */
+  paint(ctx: CanvasRenderingContext2D, view: HeatView): void;
+};
+
+const MAX_LAT = 85.05112878;
+
+function mercatorY(lat: number): number {
+  const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
+  const radians = (clamped * Math.PI) / 180;
+  return Math.log(Math.tan(Math.PI / 4 + radians / 2));
 }
 
-function inRing(ring: Ring, x: number, y: number): boolean {
-  let inside = false;
-  const count = (ring.length - 4) / 2;
-  for (let i = 0, j = count - 1; i < count; j = i++) {
-    const xi = ring[4 + i * 2];
-    const yi = ring[5 + i * 2];
-    const xj = ring[4 + j * 2];
-    const yj = ring[5 + j * 2];
-    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
-}
-
-function inPoly(poly: Poly, x: number, y: number): boolean {
-  if (x < poly.minX || x > poly.maxX || y < poly.minY || y > poly.maxY) return false;
-  let inside = false;
-  for (const ring of poly.rings) {
-    if (x < ring[0] || x > ring[2] || y < ring[1] || y > ring[3]) continue;
-    if (inRing(ring, x, y)) inside = !inside;
-  }
-  return inside;
-}
-
-/** Wraps a longitude into [-180, 180). */
-function wrapLng(lng: number): number {
-  return ((((lng + 180) % 360) + 360) % 360) - 180;
-}
-
-/** Polygons are bucketed into 5° cells so lookups stay fast with detailed coastlines. */
-const CELL_DEG = 5;
-const CELLS_X = 360 / CELL_DEG;
-const CELLS_Y = 180 / CELL_DEG;
-
-type CellIndex = Map<string, Poly[]>;
-
-function cellKey(x: number, y: number): string {
-  const cx = Math.max(0, Math.min(CELLS_X - 1, Math.floor((x + 180) / CELL_DEG)));
-  const cy = Math.max(0, Math.min(CELLS_Y - 1, Math.floor((y + 90) / CELL_DEG)));
-  return `${cx}:${cy}`;
-}
-
-function buildIndex(polys: Poly[]): CellIndex {
-  const index: CellIndex = new Map();
+function paintShapes(
+  ctx: CanvasRenderingContext2D,
+  polys: Ring[][],
+  view: HeatView,
+  northY: number,
+  spanX: number,
+  spanY: number,
+): void {
+  const { west, east, width, height } = view;
   for (const poly of polys) {
-    const x0 = Math.max(0, Math.floor((poly.minX + 180) / CELL_DEG));
-    const x1 = Math.min(CELLS_X - 1, Math.floor((poly.maxX + 180) / CELL_DEG));
-    const y0 = Math.max(0, Math.floor((poly.minY + 90) / CELL_DEG));
-    const y1 = Math.min(CELLS_Y - 1, Math.floor((poly.maxY + 90) / CELL_DEG));
-    for (let cy = y0; cy <= y1; cy++) {
-      for (let cx = x0; cx <= x1; cx++) {
-        const key = `${cx}:${cy}`;
-        const bundle = index.get(key);
-        if (bundle) bundle.push(poly);
-        else index.set(key, [poly]);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (const ring of poly) {
+      if (ring[0] < minX) minX = ring[0];
+      if (ring[2] > maxX) maxX = ring[2];
+    }
+    // Draw a copy for each world wrap that touches the view.
+    for (let shift = -360; shift <= 360; shift += 360) {
+      if (maxX + shift < west || minX + shift > east) continue;
+      ctx.beginPath();
+      for (const ring of poly) {
+        const count = (ring.length - 4) / 2;
+        for (let i = 0; i < count; i++) {
+          const px = ((ring[4 + i * 2] + shift - west) / spanX) * width;
+          const py = ((northY - mercatorY(ring[5 + i * 2])) / spanY) * height;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
       }
+      ctx.fill('evenodd');
     }
   }
-  return index;
-}
-
-function makeTester(index: CellIndex): (x: number, y: number) => boolean {
-  return (x, y) => {
-    const cell = index.get(cellKey(x, y));
-    if (!cell) return false;
-    for (const poly of cell) {
-      if (inPoly(poly, x, y)) return true;
-    }
-    return false;
-  };
 }
 
 export function buildLandMask(data: { land: Ring[][]; water?: Ring[][] }): LandMask {
-  const land = makeTester(buildIndex(toPolys(data.land)));
-  const water = makeTester(buildIndex(toPolys(data.water ?? [])));
-
+  const water = data.water ?? [];
   return {
-    within() {
-      return (lat, lng) => {
-        const x = wrapLng(lng);
-        if (water(x, lat)) return false;
-        return land(x, lat);
-      };
+    paint(ctx, view) {
+      const northY = mercatorY(view.north);
+      const southY = mercatorY(view.south);
+      const spanX = view.east - view.west;
+      const spanY = northY - southY;
+      if (!(spanX > 0) || !(spanY > 0)) return;
+      ctx.save();
+      ctx.fillStyle = '#ffffff';
+      paintShapes(ctx, data.land, view, northY, spanX, spanY);
+      if (water.length > 0) {
+        ctx.globalCompositeOperation = 'destination-out';
+        paintShapes(ctx, water, view, northY, spanX, spanY);
+      }
+      ctx.restore();
     },
   };
 }
@@ -118,7 +87,7 @@ let maskPromise: Promise<LandMask | null> | null = null;
 
 export function loadLandMask(): Promise<LandMask | null> {
   if (!maskPromise) {
-    maskPromise = fetch('/geo/land-10m.json', { cache: 'force-cache' })
+    maskPromise = fetch('/geo/land-10m-v2.json', { cache: 'force-cache' })
       .then((response) => {
         if (!response.ok) throw new Error(`Land mask failed (${response.status})`);
         return response.json() as Promise<{ land: Ring[][]; water?: Ring[][] }>;
