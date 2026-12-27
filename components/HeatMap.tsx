@@ -17,45 +17,84 @@ const MAX_LAT = 85.05112878;
 const TRANSPARENT =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
-// Colour for each whole quality value, used to paint the extrapolated field.
+// Colour for each whole quality value.
 const QUALITY_LUT = Array.from({ length: 101 }, (_, q) => qualityRgb(q));
-// Default drop in quality points per km when no nearby point shows a rate.
-const DEFAULT_FALLOFF = 3;
+// Local linear trend (quality change per km east and north) at each test.
+type Trend = { east: number; north: number };
+const TREND_CACHE = new WeakMap<SnapshotPoint[], Map<SnapshotPoint, Trend>>();
+const TREND_NEIGHBORS = 10;
+// Cap on the local trend so one odd pair of tests cannot swing far away.
+const MAX_TREND = 12;
 
 /**
- * How fast quality gets worse per km away from a point, based on the nearest
- * tested points. A big quality gap over a short distance gives a steep drop.
+ * Fits a linear trend around a test from its nearest tested points, anchored to
+ * the test's own quality. It gives the local rate at which quality gets better
+ * or worse with distance, and it extends that rate outside the sampled area.
  */
-function falloffRate(point: SnapshotPoint, points: SnapshotPoint[]): number {
-  let weightSum = 0;
-  let rateSum = 0;
+function fitTrend(point: SnapshotPoint, points: SnapshotPoint[]): Trend {
+  if ((point.k ?? 'test') !== 'test') return { east: 0, north: 0 };
+  const cosLat = Math.cos((point.lat * Math.PI) / 180);
+  const nearby: { d: number; dx: number; dy: number; q: number }[] = [];
   for (const other of points) {
-    if (other === point || (other.k ?? 'test') !== 'test' || other.q <= 0) continue;
-    const d = distanceKm(point.lat, point.lng, other.lat, other.lng);
-    if (d < 0.25 || d > 20) continue;
-    const drop = Math.abs(other.q - point.q) / d;
-    const weight = 1 / (d * d);
-    rateSum += drop * weight;
-    weightSum += weight;
+    if (other === point || (other.k ?? 'test') !== 'test') continue;
+    const dx = (other.lng - point.lng) * 111.32 * cosLat;
+    const dy = (other.lat - point.lat) * 110.574;
+    const d = Math.hypot(dx, dy);
+    if (d < 0.05 || d > 60) continue;
+    nearby.push({ d, dx, dy, q: other.q });
   }
-  if (weightSum === 0) return DEFAULT_FALLOFF;
-  return Math.min(15, Math.max(0.5, rateSum / weightSum));
+  if (nearby.length < 3) return { east: 0, north: 0 };
+  nearby.sort((a, b) => a.d - b.d);
+  const close = nearby.slice(0, TREND_NEIGHBORS);
+  const bandwidth = Math.max(1.5, close[close.length - 1].d * 1.1);
+
+  let wSum = 0;
+  let sxx = 0;
+  let sxy = 0;
+  let syy = 0;
+  let sqx = 0;
+  let sqy = 0;
+  for (const n of close) {
+    const u = n.d / bandwidth;
+    if (u >= 1) continue;
+    const w = (1 - u * u * u) ** 3;
+    const dq = n.q - point.q;
+    wSum += w;
+    sxx += w * n.dx * n.dx;
+    sxy += w * n.dx * n.dy;
+    syy += w * n.dy * n.dy;
+    sqx += w * dq * n.dx;
+    sqy += w * dq * n.dy;
+  }
+  if (wSum <= 0) return { east: 0, north: 0 };
+  // Small ridge keeps a straight-line run of tests from making a wild slope.
+  const ridge = 0.05 * wSum * bandwidth * bandwidth;
+  const a = sxx + ridge;
+  const b = sxy;
+  const d = syy + ridge;
+  const det = a * d - b * b;
+  if (Math.abs(det) < 1e-9) return { east: 0, north: 0 };
+  let east = (d * sqx - b * sqy) / det;
+  let north = (a * sqy - b * sqx) / det;
+  const size = Math.hypot(east, north);
+  if (size > MAX_TREND) {
+    east *= MAX_TREND / size;
+    north *= MAX_TREND / size;
+  }
+  return { east, north };
 }
 
-// Falloff rates are kept per point list so panning does not recompute them.
-const RATE_CACHE = new WeakMap<SnapshotPoint[], Map<SnapshotPoint, number>>();
-
-function falloffRates(points: SnapshotPoint[]): Map<SnapshotPoint, number> {
-  let rates = RATE_CACHE.get(points);
-  if (!rates) {
-    rates = new Map();
+// Trends are kept per point list so panning does not refit them.
+function trendsFor(points: SnapshotPoint[]): Map<SnapshotPoint, Trend> {
+  let trends = TREND_CACHE.get(points);
+  if (!trends) {
+    trends = new Map();
     for (const point of points) {
-      const kind = point.k ?? 'test';
-      rates.set(point, kind === 'test' ? falloffRate(point, points) : 0);
+      trends.set(point, fitTrend(point, points));
     }
-    RATE_CACHE.set(points, rates);
+    TREND_CACHE.set(points, trends);
   }
-  return rates;
+  return trends;
 }
 
 function mercatorY(lat: number): number {
@@ -87,20 +126,25 @@ function buildHeatCanvas(
   const spanX = bounds.east - bounds.west;
   if (spanX <= 0 || spanY <= 0) return null;
 
-  // Per pixel: weight and quality sum of Wi-Fi tests, weights of the two grey
-  // kinds, and the strongest single spot (so overlap does not add opacity).
-  const testWeights = new Float32Array(width * height);
-  const qualitySums = new Float32Array(width * height);
-  const darkWeights = new Float32Array(width * height);
-  const greyWeights = new Float32Array(width * height);
+  const weights = new Float32Array(width * height);
+  const reds = new Float32Array(width * height);
+  const greens = new Float32Array(width * height);
+  const blues = new Float32Array(width * height);
+  const qualities = new Float32Array(width * height);
   const peaks = new Float32Array(width * height);
 
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
   const DEG_TO_RAD = Math.PI / 180;
-  // Each spot fades to nothing at this many times its stored radius.
-  const SPOT_REACH = 1.5;
-  const rates = falloffRates(points);
+  const REACH = 2.6;
+  const REACH_SQ = REACH * REACH;
+  // Influence below this value is outside the circular reach.
+  const CUT = Math.exp(-REACH_SQ / 2.4);
+  // A wider brush than the stored radius closes gaps between tests on long roads.
+  const SPREAD = 2.4;
+  const expX = new Float32Array(width);
+  const expY = new Float32Array(height);
+  const trends = trendsFor(points);
 
   for (const point of points) {
     let lng = point.lng;
@@ -112,50 +156,76 @@ function buildHeatCanvas(
 
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
-    // Quality drops as it moves away from this point, at the rate nearby points show.
-    const falloff = rates.get(point) ?? 0;
+    const [greyRed, greyGreen, greyBlue] =
+      kind === 'nosignal' ? [42, 46, 54] : [126, 132, 141];
+    const trend = kind === 'test' ? trends.get(point) : undefined;
 
-    // Each spot is a compact circle: full quality at the point, then worse
-    // quality outward, and no effect at the edge of its radius.
+    // Radius follows how far the device moved since the last test (2–10 km).
+    // Good Wi-Fi spreads a little wider so the best places stand out.
+    const goodBoost =
+      kind === 'test' ? 1 + 0.8 * Math.max(0, Math.min(1, (point.q - 55) / 45)) : 1;
     const radiusKm =
-      Math.min(10, Math.max(1.5, Number.isFinite(point.r) ? point.r : 1.5)) * SPOT_REACH;
+      Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD * goodBoost;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
-    const rx = Math.max(0.5, radiusKm / kmPerPxX);
-    const ry = Math.max(0.5, radiusKm / kmPerPxY);
+    const rx = Math.max(0.35, radiusKm / kmPerPxX);
+    const ry = Math.max(0.35, radiusKm / kmPerPxY);
+    const boxX = Math.ceil(rx * REACH);
+    const boxY = Math.ceil(ry * REACH);
 
-    if (x + rx < 0 || x - rx > width - 1 || y + ry < 0 || y - ry > height - 1) continue;
+    if (x + boxX < 0 || x - boxX > width - 1 || y + boxY < 0 || y - boxY > height - 1) continue;
 
-    const x0 = Math.max(0, Math.floor(x - rx));
-    const x1 = Math.min(width - 1, Math.ceil(x + rx));
-    const y0 = Math.max(0, Math.floor(y - ry));
-    const y1 = Math.min(height - 1, Math.ceil(y + ry));
+    // Each location counts once. Tests at the same spot are already averaged
+    // into the point, so more tests must not make the colour stronger.
+    const x0 = Math.max(0, Math.floor(x - boxX));
+    const x1 = Math.min(width - 1, Math.ceil(x + boxX));
+    const y0 = Math.max(0, Math.floor(y - boxY));
+    const y1 = Math.min(height - 1, Math.ceil(y + boxY));
 
+    // The Gaussian is separable, so compute it per column and per row only.
+    for (let px = x0; px <= x1; px++) {
+      const nx = (px - x) / rx;
+      const nxSq = nx * nx;
+      expX[px] = nxSq > REACH_SQ ? 0 : Math.exp(-nxSq / 2.4);
+    }
     for (let py = y0; py <= y1; py++) {
-      const dyKm = (py - y) * kmPerPxY;
+      const ny = (py - y) / ry;
+      const nySq = ny * ny;
+      expY[py] = nySq > REACH_SQ ? 0 : Math.exp(-nySq / 2.4);
+    }
+
+    const eastRate = trend?.east ?? 0;
+    const northRate = trend?.north ?? 0;
+    for (let py = y0; py <= y1; py++) {
+      const fy = expY[py];
+      if (fy <= CUT) continue;
       const row = py * width;
+      const dyKm = (py - y) * kmPerPxY;
+      const baseQuality = Math.max(0, Math.min(100, point.q + northRate * dyKm));
       for (let px = x0; px <= x1; px++) {
-        const dxKm = (px - x) * kmPerPxX;
-        const distSq = dxKm * dxKm + dyKm * dyKm;
-        const norm = distSq / (radiusKm * radiusKm);
-        if (norm >= 1) continue;
-        // Smooth compact falloff: 1 at the point, 0 at the edge.
-        const influence = (1 - norm) * (1 - norm);
-        if (influence <= 0.004) continue;
+        const influence = expX[px] * fy;
+        if (influence <= CUT) continue;
         const index = row + px;
-        const distKm = Math.sqrt(distSq);
-        // Extrapolate quality outward from this point: it gets worse with distance.
-        const qHere =
-          kind === 'test' ? Math.max(0, Math.min(100, point.q - falloff * distKm)) : 0;
+        let red: number;
+        let green: number;
+        let blue: number;
+        let quality = 0;
         if (kind === 'test') {
-          testWeights[index] += influence;
-          qualitySums[index] += influence * qHere;
-        } else if (kind === 'nosignal') {
-          darkWeights[index] += influence;
+          // Extrapolate the local trend from this test to this pixel.
+          const dxKm = (px - x) * kmPerPxX;
+          quality = Math.max(0, Math.min(100, baseQuality + eastRate * dxKm));
+          [red, green, blue] = QUALITY_LUT[Math.round(quality)];
         } else {
-          greyWeights[index] += influence;
+          red = greyRed;
+          green = greyGreen;
+          blue = greyBlue;
         }
+        weights[index] += influence;
+        reds[index] += influence * red;
+        greens[index] += influence * green;
+        blues[index] += influence * blue;
+        qualities[index] += influence * quality;
         if (influence > peaks[index]) peaks[index] = influence;
       }
     }
@@ -174,23 +244,16 @@ function buildHeatCanvas(
     const row = py * width;
     for (let px = 0; px < width; px++) {
       const index = row + px;
-      const testWeight = testWeights[index];
-      const darkWeight = darkWeights[index];
-      const greyWeight = greyWeights[index];
-      const total = testWeight + darkWeight + greyWeight;
-      if (total < 0.03) continue;
-      const avgQuality =
-        testWeight > 0 ? Math.max(0, Math.min(100, qualitySums[index] / testWeight)) : 0;
-      // Blend the colour from the final quality, not from mixed colours, so a
-      // good spot next to a poor one fades through yellow instead of brown.
-      const [qr, qg, qb] = QUALITY_LUT[Math.round(avgQuality)];
-      const red = Math.round((testWeight * qr + darkWeight * 42 + greyWeight * 126) / total);
-      const green = Math.round((testWeight * qg + darkWeight * 46 + greyWeight * 132) / total);
-      const blue = Math.round((testWeight * qb + darkWeight * 54 + greyWeight * 141) / total);
-      // Opacity comes from the strongest spot at this pixel, not from overlap.
-      // Good Wi-Fi is stronger so good places stand out from weak ones.
-      const qualityBoost = 0.7 + 0.8 * (avgQuality / 100);
-      const alpha = Math.min(1, (1 - Math.exp(-1.8 * peaks[index])) * qualityBoost) * 255;
+      const weight = weights[index];
+      if (weight < 0.035) continue;
+      const red = Math.round(reds[index] / weight);
+      const green = Math.round(greens[index] / weight);
+      const blue = Math.round(blues[index] / weight);
+      // Opacity comes from the nearest location only, not from the test count.
+      // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
+      const avgQuality = Math.max(0, Math.min(100, qualities[index] / weight));
+      const qualityBoost = 0.75 + 1.0 * (avgQuality / 100);
+      const alpha = Math.min(1, (1 - Math.exp(-1.35 * peaks[index])) * qualityBoost) * 255;
       const offset = index * 4;
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
