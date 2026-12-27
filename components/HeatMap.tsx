@@ -57,10 +57,10 @@ function buildHeatCanvas(
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
   const DEG_TO_RAD = Math.PI / 180;
-  const REACH = 3;
+  const REACH = 3.2;
   const REACH_SQ = REACH * REACH;
   // Tail of the brush: a wide, gentle fade so quality carries far from data.
-  const FADE = 3.6;
+  const FADE = 4.2;
   // Influence below this value is outside the circular reach.
   const CUT = Math.exp(-REACH_SQ / FADE);
   const expX = new Float32Array(width);
@@ -79,7 +79,7 @@ function buildHeatCanvas(
 
     // One brush size for every point, so no spot sits inside another. A wide
     // brush carries the blended field far past the measured spots.
-    const radiusKm = 20;
+    const radiusKm = 30;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
@@ -157,9 +157,10 @@ function buildHeatCanvas(
       // Opacity comes from the nearest location only, not from the test count.
       // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
       const qualityBoost = 0.7 + 0.8 * (avgQuality / 100);
-      // Keep the map readable under the heat: soft edges, gentle peak opacity.
-      const alpha =
-        Math.min(0.86, (1 - Math.exp(-0.6 * coverage[index])) * qualityBoost) * 255;
+      // Keep the map readable under the heat. Opacity falls away faster than
+      // the brush reaches, so the far field fades to almost nothing.
+      const base = 1 - Math.exp(-0.9 * coverage[index]);
+      const alpha = Math.min(0.86, base ** 1.5 * qualityBoost) * 255;
       const offset = index * 4;
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
