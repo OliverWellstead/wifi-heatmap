@@ -57,10 +57,12 @@ function buildHeatCanvas(
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
   const DEG_TO_RAD = Math.PI / 180;
-  const REACH = 2.6;
+  const REACH = 3;
   const REACH_SQ = REACH * REACH;
+  // Tail of the brush: a wide, gentle fade so quality carries far from data.
+  const FADE = 3.6;
   // Influence below this value is outside the circular reach.
-  const CUT = Math.exp(-REACH_SQ / 2.4);
+  const CUT = Math.exp(-REACH_SQ / FADE);
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
 
@@ -76,8 +78,8 @@ function buildHeatCanvas(
     const kind = point.k ?? 'test';
 
     // One brush size for every point, so no spot sits inside another. A wide
-    // brush carries the blended field further past the measured spots.
-    const radiusKm = 10;
+    // brush carries the blended field far past the measured spots.
+    const radiusKm = 20;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
@@ -99,12 +101,12 @@ function buildHeatCanvas(
     for (let px = x0; px <= x1; px++) {
       const nx = (px - x) / rx;
       const nxSq = nx * nx;
-      expX[px] = nxSq > REACH_SQ ? 0 : Math.exp(-nxSq / 2.4);
+      expX[px] = nxSq > REACH_SQ ? 0 : Math.exp(-nxSq / FADE);
     }
     for (let py = y0; py <= y1; py++) {
       const ny = (py - y) / ry;
       const nySq = ny * ny;
-      expY[py] = nySq > REACH_SQ ? 0 : Math.exp(-nySq / 2.4);
+      expY[py] = nySq > REACH_SQ ? 0 : Math.exp(-nySq / FADE);
     }
 
     for (let py = y0; py <= y1; py++) {
