@@ -46,11 +46,12 @@ function buildHeatCanvas(
   const spanX = bounds.east - bounds.west;
   if (spanX <= 0 || spanY <= 0) return null;
 
-  const weights = new Float32Array(width * height);
-  const reds = new Float32Array(width * height);
-  const greens = new Float32Array(width * height);
-  const blues = new Float32Array(width * height);
-  const qualities = new Float32Array(width * height);
+  // Test quality is averaged before it becomes a colour, so the field between
+  // two tests moves along the quality ramp instead of mixing green and red.
+  const testWeights = new Float32Array(width * height);
+  const qualitySums = new Float32Array(width * height);
+  const darkWeights = new Float32Array(width * height);
+  const greyWeights = new Float32Array(width * height);
   const peaks = new Float32Array(width * height);
 
   const KM_PER_DEG_LAT = 110.574;
@@ -75,12 +76,6 @@ function buildHeatCanvas(
 
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
-    const [pointRed, pointGreen, pointBlue] =
-      kind === 'test'
-        ? qualityRgb(point.q)
-        : kind === 'nosignal'
-          ? [42, 46, 54]
-          : [126, 132, 141];
 
     // Radius follows how far the device moved since the last test (2–10 km).
     // Good Wi-Fi spreads a little wider so the best places stand out.
@@ -125,11 +120,14 @@ function buildHeatCanvas(
         const influence = expX[px] * fy;
         if (influence <= CUT) continue;
         const index = row + px;
-        weights[index] += influence;
-        reds[index] += influence * pointRed;
-        greens[index] += influence * pointGreen;
-        blues[index] += influence * pointBlue;
-        qualities[index] += influence * (kind === 'test' ? point.q : 0);
+        if (kind === 'test') {
+          testWeights[index] += influence;
+          qualitySums[index] += influence * point.q;
+        } else if (kind === 'nosignal') {
+          darkWeights[index] += influence;
+        } else {
+          greyWeights[index] += influence;
+        }
         if (influence > peaks[index]) peaks[index] = influence;
       }
     }
@@ -148,14 +146,19 @@ function buildHeatCanvas(
     const row = py * width;
     for (let px = 0; px < width; px++) {
       const index = row + px;
-      const weight = weights[index];
-      if (weight < 0.035) continue;
-      const red = Math.round(reds[index] / weight);
-      const green = Math.round(greens[index] / weight);
-      const blue = Math.round(blues[index] / weight);
+      const testWeight = testWeights[index];
+      const darkWeight = darkWeights[index];
+      const greyWeight = greyWeights[index];
+      const total = testWeight + darkWeight + greyWeight;
+      if (total < 0.035) continue;
+      const avgQuality =
+        total > 0 ? Math.max(0, Math.min(100, qualitySums[index] / total)) : 0;
+      const [qr, qg, qb] = qualityRgb(avgQuality);
+      const red = Math.round((testWeight * qr + darkWeight * 42 + greyWeight * 126) / total);
+      const green = Math.round((testWeight * qg + darkWeight * 46 + greyWeight * 132) / total);
+      const blue = Math.round((testWeight * qb + darkWeight * 54 + greyWeight * 141) / total);
       // Opacity comes from the nearest location only, not from the test count.
       // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
-      const avgQuality = Math.max(0, Math.min(100, qualities[index] / weight));
       const qualityBoost = 0.75 + 1.0 * (avgQuality / 100);
       const alpha = Math.min(1, (1 - Math.exp(-1.35 * peaks[index])) * qualityBoost) * 255;
       const offset = index * 4;
