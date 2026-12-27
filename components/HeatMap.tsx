@@ -17,6 +17,47 @@ const MAX_LAT = 85.05112878;
 const TRANSPARENT =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
+// Colour for each whole quality value, used to paint the extrapolated field.
+const QUALITY_LUT = Array.from({ length: 101 }, (_, q) => qualityRgb(q));
+// Default drop in quality points per km when no nearby point shows a rate.
+const DEFAULT_FALLOFF = 3;
+
+/**
+ * How fast quality gets worse per km away from a point, based on the nearest
+ * tested points. A big quality gap over a short distance gives a steep drop.
+ */
+function falloffRate(point: SnapshotPoint, points: SnapshotPoint[]): number {
+  let weightSum = 0;
+  let rateSum = 0;
+  for (const other of points) {
+    if (other === point || (other.k ?? 'test') !== 'test' || other.q <= 0) continue;
+    const d = distanceKm(point.lat, point.lng, other.lat, other.lng);
+    if (d < 0.25 || d > 25) continue;
+    const drop = Math.abs(other.q - point.q) / d;
+    const weight = 1 / d;
+    rateSum += drop * weight;
+    weightSum += weight;
+  }
+  if (weightSum === 0) return DEFAULT_FALLOFF;
+  return Math.min(15, Math.max(0.5, rateSum / weightSum));
+}
+
+// Falloff rates are kept per point list so panning does not recompute them.
+const RATE_CACHE = new WeakMap<SnapshotPoint[], Map<SnapshotPoint, number>>();
+
+function falloffRates(points: SnapshotPoint[]): Map<SnapshotPoint, number> {
+  let rates = RATE_CACHE.get(points);
+  if (!rates) {
+    rates = new Map();
+    for (const point of points) {
+      const kind = point.k ?? 'test';
+      rates.set(point, kind === 'test' ? falloffRate(point, points) : 0);
+    }
+    RATE_CACHE.set(points, rates);
+  }
+  return rates;
+}
+
 function mercatorY(lat: number): number {
   const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
   const radians = (clamped * Math.PI) / 180;
@@ -60,10 +101,9 @@ function buildHeatCanvas(
   const REACH_SQ = REACH * REACH;
   // Influence below this value is outside the circular reach.
   const CUT = Math.exp(-REACH_SQ / 2.4);
-  // A wider brush than the stored radius closes gaps between tests on long roads.
-  const SPREAD = 2.4;
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
+  const rates = falloffRates(points);
 
   for (const point of points) {
     let lng = point.lng;
@@ -75,19 +115,12 @@ function buildHeatCanvas(
 
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
-    const [pointRed, pointGreen, pointBlue] =
-      kind === 'test'
-        ? qualityRgb(point.q)
-        : kind === 'nosignal'
-          ? [42, 46, 54]
-          : [126, 132, 141];
+    const grey: [number, number, number] = kind === 'nosignal' ? [42, 46, 54] : [126, 132, 141];
+    // Quality drops as it moves away from this point, at the rate nearby points show.
+    const falloff = rates.get(point) ?? 0;
 
     // Radius follows how far the device moved since the last test (2–10 km).
-    // Good Wi-Fi spreads a little wider so the best places stand out.
-    const goodBoost =
-      kind === 'test' ? 1 + 0.8 * Math.max(0, Math.min(1, (point.q - 55) / 45)) : 1;
-    const radiusKm =
-      Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD * goodBoost;
+    const radiusKm = Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2));
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
@@ -121,15 +154,22 @@ function buildHeatCanvas(
       const fy = expY[py];
       if (fy <= CUT) continue;
       const row = py * width;
+      const dyKm = (py - y) * kmPerPxY;
       for (let px = x0; px <= x1; px++) {
         const influence = expX[px] * fy;
         if (influence <= CUT) continue;
         const index = row + px;
+        const dxKm = (px - x) * kmPerPxX;
+        const distKm = Math.sqrt(dxKm * dxKm + dyKm * dyKm);
+        // Extrapolate quality outward from this point: it gets worse with distance.
+        const qHere =
+          kind === 'test' ? Math.max(0, Math.min(100, point.q - falloff * distKm)) : 0;
+        const rgb = kind === 'test' ? QUALITY_LUT[Math.round(qHere)] : grey;
         weights[index] += influence;
-        reds[index] += influence * pointRed;
-        greens[index] += influence * pointGreen;
-        blues[index] += influence * pointBlue;
-        qualities[index] += influence * (kind === 'test' ? point.q : 0);
+        reds[index] += influence * rgb[0];
+        greens[index] += influence * rgb[1];
+        blues[index] += influence * rgb[2];
+        qualities[index] += influence * qHere;
         if (influence > peaks[index]) peaks[index] = influence;
       }
     }
@@ -225,6 +265,49 @@ function buildHeatUrl(
   }
 
   return out.toDataURL('image/png');
+}
+
+function distanceKm(latA: number, lngA: number, latB: number, lngB: number): number {
+  const rad = Math.PI / 180;
+  const dLat = (latB - latA) * rad;
+  const dLng = (lngB - lngA) * rad;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(latA * rad) * Math.cos(latB * rad) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+/**
+ * Finds the middle of the best Wi-Fi area: the best tested point, moved to the
+ * weighted centre of the good tests around it.
+ */
+function findGoodSpot(points: SnapshotPoint[]): { lat: number; lng: number } | null {
+  const good = points.filter((point) => (point.k ?? 'test') === 'test' && point.q > 0);
+  if (good.length === 0) {
+    return points.length > 0 ? { lat: points[0].lat, lng: points[0].lng } : null;
+  }
+  let best = good[0];
+  let bestScore = -1;
+  for (const point of good) {
+    const score = point.q * Math.log2(2 + Math.max(0, point.n));
+    if (score > bestScore) {
+      bestScore = score;
+      best = point;
+    }
+  }
+  let weightSum = 0;
+  let latSum = 0;
+  let lngSum = 0;
+  for (const point of good) {
+    if (point.q < 50) continue;
+    if (distanceKm(best.lat, best.lng, point.lat, point.lng) > 8) continue;
+    const weight = point.q * Math.max(1, point.n);
+    weightSum += weight;
+    latSum += weight * point.lat;
+    lngSum += weight * point.lng;
+  }
+  if (weightSum === 0) return { lat: best.lat, lng: best.lng };
+  return { lat: latSum / weightSum, lng: lngSum / weightSum };
 }
 
 function popupHtml(point: SnapshotPoint): string {
@@ -452,17 +535,11 @@ function HeatMap({
         const hadPoints = hadPointsRef.current;
         hadPointsRef.current = allPoints.length > 0;
 
-        if (
-          allPoints.length > 0 &&
-          (!hadPoints || focusRef.current !== focusKeyRef.current)
-        ) {
-          focusRef.current = focusKeyRef.current;
-          const latLngs = allPoints.map((point) => [point.lat, point.lng] as [number, number]);
-          map.fitBounds(L.latLngBounds(latLngs), {
-            padding: [44, 44],
-            maxZoom: 5.5,
-            animate: false,
-          });
+        if (allPoints.length > 0 && !hadPoints) {
+          const spot = findGoodSpot(allPoints);
+          if (spot) {
+            map.setView([spot.lat, spot.lng], 10.5, { animate: false });
+          }
         }
       };
 
