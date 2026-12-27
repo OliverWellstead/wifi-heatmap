@@ -439,7 +439,7 @@ body::before {
 }
 
 .signal-heat {
-  mix-blend-mode: multiply;
+  mix-blend-mode: normal;
 }
 
 .map-hud {
