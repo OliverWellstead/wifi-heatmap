@@ -51,44 +51,64 @@ function inPoly(poly: Poly, x: number, y: number): boolean {
   return inside;
 }
 
-function inAny(polys: Poly[], x: number, y: number): boolean {
-  for (const poly of polys) {
-    if (inPoly(poly, x, y)) return true;
-  }
-  return false;
-}
-
 /** Wraps a longitude into [-180, 180). */
 function wrapLng(lng: number): number {
   return ((((lng + 180) % 360) + 360) % 360) - 180;
 }
 
+/** Polygons are bucketed into 5° cells so lookups stay fast with detailed coastlines. */
+const CELL_DEG = 5;
+const CELLS_X = 360 / CELL_DEG;
+const CELLS_Y = 180 / CELL_DEG;
+
+type CellIndex = Map<string, Poly[]>;
+
+function cellKey(x: number, y: number): string {
+  const cx = Math.max(0, Math.min(CELLS_X - 1, Math.floor((x + 180) / CELL_DEG)));
+  const cy = Math.max(0, Math.min(CELLS_Y - 1, Math.floor((y + 90) / CELL_DEG)));
+  return `${cx}:${cy}`;
+}
+
+function buildIndex(polys: Poly[]): CellIndex {
+  const index: CellIndex = new Map();
+  for (const poly of polys) {
+    const x0 = Math.max(0, Math.floor((poly.minX + 180) / CELL_DEG));
+    const x1 = Math.min(CELLS_X - 1, Math.floor((poly.maxX + 180) / CELL_DEG));
+    const y0 = Math.max(0, Math.floor((poly.minY + 90) / CELL_DEG));
+    const y1 = Math.min(CELLS_Y - 1, Math.floor((poly.maxY + 90) / CELL_DEG));
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const key = `${cx}:${cy}`;
+        const bundle = index.get(key);
+        if (bundle) bundle.push(poly);
+        else index.set(key, [poly]);
+      }
+    }
+  }
+  return index;
+}
+
+function makeTester(index: CellIndex): (x: number, y: number) => boolean {
+  return (x, y) => {
+    const cell = index.get(cellKey(x, y));
+    if (!cell) return false;
+    for (const poly of cell) {
+      if (inPoly(poly, x, y)) return true;
+    }
+    return false;
+  };
+}
+
 export function buildLandMask(data: { land: Ring[][]; water?: Ring[][] }): LandMask {
-  const land = toPolys(data.land);
-  const water = toPolys(data.water ?? []);
+  const land = makeTester(buildIndex(toPolys(data.land)));
+  const water = makeTester(buildIndex(toPolys(data.water ?? [])));
 
   return {
-    within(bounds) {
-      const west = wrapLng(bounds.west);
-      const east = wrapLng(bounds.east);
-      const crossesDateLine = bounds.east - bounds.west >= 360 || east < west;
-      const south = bounds.south;
-      const north = bounds.north;
-
-      const pick = (polys: Poly[]) => {
-        if (crossesDateLine) return polys;
-        return polys.filter(
-          (poly) =>
-            poly.maxX >= west && poly.minX <= east && poly.maxY >= south && poly.minY <= north,
-        );
-      };
-      const localLand = pick(land);
-      const localWater = pick(water);
-
+    within() {
       return (lat, lng) => {
         const x = wrapLng(lng);
-        if (inAny(localWater, x, lat)) return false;
-        return inAny(localLand, x, lat);
+        if (water(x, lat)) return false;
+        return land(x, lat);
       };
     },
   };
@@ -98,7 +118,7 @@ let maskPromise: Promise<LandMask | null> | null = null;
 
 export function loadLandMask(): Promise<LandMask | null> {
   if (!maskPromise) {
-    maskPromise = fetch('/geo/land-50m.json', { cache: 'force-cache' })
+    maskPromise = fetch('/geo/land-10m.json', { cache: 'force-cache' })
       .then((response) => {
         if (!response.ok) throw new Error(`Land mask failed (${response.status})`);
         return response.json() as Promise<{ land: Ring[][]; water?: Ring[][] }>;

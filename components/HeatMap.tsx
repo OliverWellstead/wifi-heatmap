@@ -34,8 +34,8 @@ function buildHeatUrl(
   aspect: number,
   isLand: LandTester | null,
 ): string {
-  const width = 144;
-  const height = Math.max(48, Math.min(180, Math.round(width / Math.max(0.6, aspect))));
+  const width = 288;
+  const height = Math.max(64, Math.min(360, Math.round(width / Math.max(0.6, aspect))));
 
   const northY = mercatorY(bounds.north);
   const southY = mercatorY(bounds.south);
@@ -142,19 +142,66 @@ function buildHeatUrl(
   const data = image.data;
 
   const rowLat = new Float32Array(height);
+  const subLat = [
+    new Float32Array(height),
+    new Float32Array(height),
+    new Float32Array(height),
+  ];
+  // Mark every land pixel first. Coast pixels later get a partial alpha so the
+  // heat follows the land edge smoothly instead of stopping on a square grid.
+  const landGrid = isLand ? new Uint8Array(width * height) : null;
   for (let py = 0; py < height; py++) {
     const y = northY - ((py + 0.5) / height) * spanY;
     rowLat[py] = Math.atan(Math.sinh(y)) / DEG_TO_RAD;
+    if (landGrid && isLand) {
+      const lat = rowLat[py];
+      const row = py * width;
+      for (let px = 0; px < width; px++) {
+        landGrid[row + px] = isLand(
+          lat,
+          bounds.west + ((px + 0.5) / width) * spanX,
+        )
+          ? 1
+          : 0;
+      }
+      for (let s = 0; s < 3; s++) {
+        const ySub = northY - ((py + (s + 0.5) / 3) / height) * spanY;
+        subLat[s][py] = Math.atan(Math.sinh(ySub)) / DEG_TO_RAD;
+      }
+    }
   }
 
   for (let py = 0; py < height; py++) {
-    const lat = rowLat[py];
     const row = py * width;
     for (let px = 0; px < width; px++) {
       const index = row + px;
       const weight = weights[index];
       if (weight < 0.035) continue;
-      if (isLand && !isLand(lat, bounds.west + ((px + 0.5) / width) * spanX)) continue;
+      let coverage = 1;
+      if (landGrid && isLand) {
+        if (!landGrid[index]) continue;
+        const edge =
+          px === 0 ||
+          px === width - 1 ||
+          py === 0 ||
+          py === height - 1 ||
+          !landGrid[index - 1] ||
+          !landGrid[index + 1] ||
+          !landGrid[index - width] ||
+          !landGrid[index + width];
+        if (edge) {
+          let inside = 0;
+          for (let sy = 0; sy < 3; sy++) {
+            const lat = subLat[sy][py];
+            for (let sx = 0; sx < 3; sx++) {
+              const lng = bounds.west + ((px + (sx + 0.5) / 3) / width) * spanX;
+              if (isLand(lat, lng)) inside += 1;
+            }
+          }
+          coverage = inside / 9;
+          if (coverage === 0) continue;
+        }
+      }
       const red = Math.round(reds[index] / weight);
       const green = Math.round(greens[index] / weight);
       const blue = Math.round(blues[index] / weight);
@@ -167,7 +214,7 @@ function buildHeatUrl(
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
       data[offset + 2] = Math.max(0, Math.min(255, blue));
-      data[offset + 3] = Math.round(alpha);
+      data[offset + 3] = Math.round(alpha * coverage);
     }
   }
 
