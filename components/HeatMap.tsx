@@ -183,14 +183,16 @@ function buildHeatUrl(
   const spanY = mercatorY(bounds.north) - mercatorY(bounds.south);
   if (spanX <= 0 || spanY <= 0) return TRANSPARENT;
 
-  const lowHeight = Math.max(64, Math.min(360, Math.round(HEAT_WIDTH * (spanY / spanX))));
+  // The overlay covers the map plus its padding (1.5x the screen size), so its
+  // pixel aspect ratio is the same as the map view.
+  const aspect = size.y / Math.max(1, size.x);
+  const lowHeight = Math.max(64, Math.min(360, Math.round(HEAT_WIDTH * aspect)));
   const heat = buildHeatCanvas(points, bounds, HEAT_WIDTH, lowHeight);
   if (!heat) return TRANSPARENT;
 
-  // The overlay covers the map plus its padding (1.5x the screen size).
   const dpr = typeof window === 'undefined' ? 1 : Math.min(1.5, window.devicePixelRatio || 1);
   const outWidth = Math.max(1, Math.min(1600, Math.round(size.x * 1.5 * dpr)));
-  const outHeight = Math.max(1, Math.round(outWidth * (spanY / spanX)));
+  const outHeight = Math.max(1, Math.round(outWidth * aspect));
   const out = document.createElement('canvas');
   out.width = outWidth;
   out.height = outHeight;
