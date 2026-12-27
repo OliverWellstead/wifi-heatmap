@@ -17,31 +17,6 @@ const MAX_LAT = 85.05112878;
 const TRANSPARENT =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
-// Distance to nearby tests, used to give every spot a similar brush size.
-const SPACING_CACHE = new WeakMap<SnapshotPoint[], Map<SnapshotPoint, number>>();
-
-function spacingsFor(points: SnapshotPoint[]): Map<SnapshotPoint, number> {
-  let spacings = SPACING_CACHE.get(points);
-  if (!spacings) {
-    spacings = new Map();
-    const tested = points.filter((point) => (point.k ?? 'test') === 'test');
-    for (const point of tested) {
-      const distances: number[] = [];
-      for (const other of tested) {
-        if (other === point) continue;
-        distances.push(
-          distanceKm(point.lat, point.lng, other.lat, other.lng),
-        );
-      }
-      distances.sort((a, b) => a - b);
-      const pick = distances[Math.min(3, distances.length - 1)];
-      spacings.set(point, Number.isFinite(pick) ? pick : 0);
-    }
-    SPACING_CACHE.set(points, spacings);
-  }
-  return spacings;
-}
-
 function mercatorY(lat: number): number {
   const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
   const radians = (clamped * Math.PI) / 180;
@@ -86,11 +61,8 @@ function buildHeatCanvas(
   const REACH_SQ = REACH * REACH;
   // Influence below this value is outside the circular reach.
   const CUT = Math.exp(-REACH_SQ / 2.4);
-  // A wider brush than the stored radius closes gaps between tests on long roads.
-  const SPREAD = 2.4;
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
-  const spacings = spacingsFor(points);
 
   for (const point of points) {
     let lng = point.lng;
@@ -103,11 +75,8 @@ function buildHeatCanvas(
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
 
-    // Use the local gap between tests for the brush size, so nearby spots
-    // blend into one smooth field instead of forming separate patches.
-    const spacing = spacings.get(point) ?? 0;
-    const fallback = Math.min(10, Math.max(2, Number.isFinite(point.r) ? point.r : 2)) * SPREAD;
-    const radiusKm = Math.min(20, Math.max(5, spacing > 0 ? spacing * 2.2 : fallback));
+    // One brush size for every point, so no spot sits inside another.
+    const radiusKm = 6;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
@@ -481,7 +450,7 @@ function HeatMap({
                   ? '#2a2e36'
                   : '#7e848d';
             L.circleMarker([point.lat, point.lng], {
-              radius: 4 + Math.min(3.4, Math.log2(1 + point.n)),
+              radius: 5,
               color: '#ffffff',
               weight: 1.5,
               opacity: 0.95,
