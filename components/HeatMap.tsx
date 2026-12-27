@@ -52,7 +52,9 @@ function buildHeatCanvas(
   const qualitySums = new Float32Array(width * height);
   const darkWeights = new Float32Array(width * height);
   const greyWeights = new Float32Array(width * height);
-  const coverage = new Float32Array(width * height);
+  // Nearest real data point for each pixel, as a squared share of the reach.
+  const nearest = new Float32Array(width * height);
+  nearest.fill(Infinity);
 
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
@@ -126,6 +128,7 @@ function buildHeatCanvas(
         const influence = expX[px] * fy * edgeFade;
         if (influence <= CUT) continue;
         const index = row + px;
+        if (norm < nearest[index]) nearest[index] = norm;
         if (kind === 'test') {
           testWeights[index] += influence;
           qualitySums[index] += influence * point.q;
@@ -134,7 +137,6 @@ function buildHeatCanvas(
         } else {
           greyWeights[index] += influence;
         }
-        coverage[index] += influence;
       }
     }
   }
@@ -166,10 +168,11 @@ function buildHeatCanvas(
       // Opacity comes from the nearest location only, not from the test count.
       // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
       const qualityBoost = 0.7 + 0.8 * (avgQuality / 100);
-      // Keep the map readable under the heat. Opacity falls away faster than
-      // the brush reaches, so the far field fades to almost nothing.
-      const base = 1 - Math.exp(-0.9 * coverage[index]);
-      const alpha = Math.min(0.86, base ** 1.5 * qualityBoost) * 255;
+      // Opacity shows how close this pixel is to real data: full near a test,
+      // lower the further away it gets, and zero at the edge of the field.
+      const away = Math.min(1, Math.sqrt(nearest[index]));
+      const accuracy = (1 - away) ** 1.3;
+      const alpha = Math.min(0.86, accuracy * qualityBoost) * 255;
       const offset = index * 4;
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
