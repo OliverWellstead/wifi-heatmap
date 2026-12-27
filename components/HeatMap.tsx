@@ -57,14 +57,16 @@ function buildHeatCanvas(
   const KM_PER_DEG_LAT = 110.574;
   const KM_PER_DEG_LNG = 111.32;
   const DEG_TO_RAD = Math.PI / 180;
-  const REACH = 3.2;
+  const REACH = 4;
   const REACH_SQ = REACH * REACH;
   // Tail of the brush: a wide, gentle fade so quality carries far from data.
   const FADE = 4.2;
-  // Influence below this value is outside the circular reach.
-  const CUT = Math.exp(-REACH_SQ / FADE);
+  // Smaller than this is invisible, so skip it for speed.
+  const CUT = 0.0001;
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
+  const nxSqArr = new Float32Array(width);
+  const nySqArr = new Float32Array(height);
 
   for (const point of points) {
     let lng = point.lng;
@@ -101,20 +103,27 @@ function buildHeatCanvas(
     for (let px = x0; px <= x1; px++) {
       const nx = (px - x) / rx;
       const nxSq = nx * nx;
+      nxSqArr[px] = nxSq;
       expX[px] = nxSq > REACH_SQ ? 0 : Math.exp(-nxSq / FADE);
     }
     for (let py = y0; py <= y1; py++) {
       const ny = (py - y) / ry;
       const nySq = ny * ny;
+      nySqArr[py] = nySq;
       expY[py] = nySq > REACH_SQ ? 0 : Math.exp(-nySq / FADE);
     }
 
     for (let py = y0; py <= y1; py++) {
       const fy = expY[py];
-      if (fy <= CUT) continue;
+      if (fy <= 0) continue;
       const row = py * width;
+      const nySq = nySqArr[py];
       for (let px = x0; px <= x1; px++) {
-        const influence = expX[px] * fy;
+        // A smooth window pulls every spot down to zero at its outer edge.
+        const norm = (nxSqArr[px] + nySq) / REACH_SQ;
+        if (norm >= 1) continue;
+        const edgeFade = (1 - norm) * (1 - norm);
+        const influence = expX[px] * fy * edgeFade;
         if (influence <= CUT) continue;
         const index = row + px;
         if (kind === 'test') {
