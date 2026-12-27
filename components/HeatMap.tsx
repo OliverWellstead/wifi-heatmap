@@ -184,8 +184,10 @@ function buildHeatCanvas(
       const blue = Math.round((testWeight * qb + darkWeight * 54 + greyWeight * 141) / total);
       // Opacity comes from the nearest location only, not from the test count.
       // Good Wi-Fi gets a stronger colour so it stands out from weak spots.
-      const qualityBoost = 0.75 + 1.0 * (avgQuality / 100);
-      const alpha = Math.min(1, (1 - Math.exp(-0.9 * coverage[index])) * qualityBoost) * 255;
+      const qualityBoost = 0.7 + 0.8 * (avgQuality / 100);
+      // Keep the map readable under the heat: soft edges, gentle peak opacity.
+      const alpha =
+        Math.min(0.86, (1 - Math.exp(-0.6 * coverage[index])) * qualityBoost) * 255;
       const offset = index * 4;
       data[offset] = Math.max(0, Math.min(255, red));
       data[offset + 1] = Math.max(0, Math.min(255, green));
@@ -436,7 +438,7 @@ function HeatMap({
       L.control.attribution({ position: 'bottomright', prefix: false }).addTo(map);
 
       const overlay: ImageOverlay = L.imageOverlay(TRANSPARENT, map.getBounds(), {
-        opacity: 0.93,
+        opacity: 0.8,
         interactive: false,
         className: 'signal-heat',
       }).addTo(map);
