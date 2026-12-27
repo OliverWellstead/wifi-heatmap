@@ -75,8 +75,9 @@ function buildHeatCanvas(
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
 
-    // One brush size for every point, so no spot sits inside another.
-    const radiusKm = 6;
+    // One brush size for every point, so no spot sits inside another. A wide
+    // brush carries the blended field further past the measured spots.
+    const radiusKm = 10;
     const cosLat = Math.max(0.05, Math.cos(point.lat * DEG_TO_RAD));
     const kmPerPxX = (spanX / width) * KM_PER_DEG_LNG * cosLat;
     const kmPerPxY = (spanY / height) * cosLat * (180 / Math.PI) * KM_PER_DEG_LAT;
