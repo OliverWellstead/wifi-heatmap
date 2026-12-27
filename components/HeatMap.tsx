@@ -17,86 +17,6 @@ const MAX_LAT = 85.05112878;
 const TRANSPARENT =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
-// Colour for each whole quality value.
-const QUALITY_LUT = Array.from({ length: 101 }, (_, q) => qualityRgb(q));
-// Local linear trend (quality change per km east and north) at each test.
-type Trend = { east: number; north: number };
-const TREND_CACHE = new WeakMap<SnapshotPoint[], Map<SnapshotPoint, Trend>>();
-const TREND_NEIGHBORS = 10;
-// Cap on the local trend so one odd pair of tests cannot swing far away.
-const MAX_TREND = 12;
-
-/**
- * Fits a linear trend around a test from its nearest tested points, anchored to
- * the test's own quality. It gives the local rate at which quality gets better
- * or worse with distance, and it extends that rate outside the sampled area.
- */
-function fitTrend(point: SnapshotPoint, points: SnapshotPoint[]): Trend {
-  if ((point.k ?? 'test') !== 'test') return { east: 0, north: 0 };
-  const cosLat = Math.cos((point.lat * Math.PI) / 180);
-  const nearby: { d: number; dx: number; dy: number; q: number }[] = [];
-  for (const other of points) {
-    if (other === point || (other.k ?? 'test') !== 'test') continue;
-    const dx = (other.lng - point.lng) * 111.32 * cosLat;
-    const dy = (other.lat - point.lat) * 110.574;
-    const d = Math.hypot(dx, dy);
-    if (d < 0.05 || d > 60) continue;
-    nearby.push({ d, dx, dy, q: other.q });
-  }
-  if (nearby.length < 3) return { east: 0, north: 0 };
-  nearby.sort((a, b) => a.d - b.d);
-  const close = nearby.slice(0, TREND_NEIGHBORS);
-  const bandwidth = Math.max(1.5, close[close.length - 1].d * 1.1);
-
-  let wSum = 0;
-  let sxx = 0;
-  let sxy = 0;
-  let syy = 0;
-  let sqx = 0;
-  let sqy = 0;
-  for (const n of close) {
-    const u = n.d / bandwidth;
-    if (u >= 1) continue;
-    const w = (1 - u * u * u) ** 3;
-    const dq = n.q - point.q;
-    wSum += w;
-    sxx += w * n.dx * n.dx;
-    sxy += w * n.dx * n.dy;
-    syy += w * n.dy * n.dy;
-    sqx += w * dq * n.dx;
-    sqy += w * dq * n.dy;
-  }
-  if (wSum <= 0) return { east: 0, north: 0 };
-  // Small ridge keeps a straight-line run of tests from making a wild slope.
-  const ridge = 0.05 * wSum * bandwidth * bandwidth;
-  const a = sxx + ridge;
-  const b = sxy;
-  const d = syy + ridge;
-  const det = a * d - b * b;
-  if (Math.abs(det) < 1e-9) return { east: 0, north: 0 };
-  let east = (d * sqx - b * sqy) / det;
-  let north = (a * sqy - b * sqx) / det;
-  const size = Math.hypot(east, north);
-  if (size > MAX_TREND) {
-    east *= MAX_TREND / size;
-    north *= MAX_TREND / size;
-  }
-  return { east, north };
-}
-
-// Trends are kept per point list so panning does not refit them.
-function trendsFor(points: SnapshotPoint[]): Map<SnapshotPoint, Trend> {
-  let trends = TREND_CACHE.get(points);
-  if (!trends) {
-    trends = new Map();
-    for (const point of points) {
-      trends.set(point, fitTrend(point, points));
-    }
-    TREND_CACHE.set(points, trends);
-  }
-  return trends;
-}
-
 function mercatorY(lat: number): number {
   const clamped = Math.max(-MAX_LAT, Math.min(MAX_LAT, lat));
   const radians = (clamped * Math.PI) / 180;
@@ -144,7 +64,6 @@ function buildHeatCanvas(
   const SPREAD = 2.4;
   const expX = new Float32Array(width);
   const expY = new Float32Array(height);
-  const trends = trendsFor(points);
 
   for (const point of points) {
     let lng = point.lng;
@@ -156,9 +75,12 @@ function buildHeatCanvas(
 
     // Wi-Fi tests use the quality ramp; no-signal marks and mobile-only checks are grey.
     const kind = point.k ?? 'test';
-    const [greyRed, greyGreen, greyBlue] =
-      kind === 'nosignal' ? [42, 46, 54] : [126, 132, 141];
-    const trend = kind === 'test' ? trends.get(point) : undefined;
+    const [pointRed, pointGreen, pointBlue] =
+      kind === 'test'
+        ? qualityRgb(point.q)
+        : kind === 'nosignal'
+          ? [42, 46, 54]
+          : [126, 132, 141];
 
     // Radius follows how far the device moved since the last test (2–10 km).
     // Good Wi-Fi spreads a little wider so the best places stand out.
@@ -195,37 +117,19 @@ function buildHeatCanvas(
       expY[py] = nySq > REACH_SQ ? 0 : Math.exp(-nySq / 2.4);
     }
 
-    const eastRate = trend?.east ?? 0;
-    const northRate = trend?.north ?? 0;
     for (let py = y0; py <= y1; py++) {
       const fy = expY[py];
       if (fy <= CUT) continue;
       const row = py * width;
-      const dyKm = (py - y) * kmPerPxY;
-      const baseQuality = Math.max(0, Math.min(100, point.q + northRate * dyKm));
       for (let px = x0; px <= x1; px++) {
         const influence = expX[px] * fy;
         if (influence <= CUT) continue;
         const index = row + px;
-        let red: number;
-        let green: number;
-        let blue: number;
-        let quality = 0;
-        if (kind === 'test') {
-          // Extrapolate the local trend from this test to this pixel.
-          const dxKm = (px - x) * kmPerPxX;
-          quality = Math.max(0, Math.min(100, baseQuality + eastRate * dxKm));
-          [red, green, blue] = QUALITY_LUT[Math.round(quality)];
-        } else {
-          red = greyRed;
-          green = greyGreen;
-          blue = greyBlue;
-        }
         weights[index] += influence;
-        reds[index] += influence * red;
-        greens[index] += influence * green;
-        blues[index] += influence * blue;
-        qualities[index] += influence * quality;
+        reds[index] += influence * pointRed;
+        greens[index] += influence * pointGreen;
+        blues[index] += influence * pointBlue;
+        qualities[index] += influence * (kind === 'test' ? point.q : 0);
         if (influence > peaks[index]) peaks[index] = influence;
       }
     }
